@@ -536,6 +536,7 @@ impl GtkDisplayBackend {
                     present_dmabuf: None,
                     set_cursor: None,
                     move_cursor: None,
+                    present_surface: None,
                 },
             },
         }
