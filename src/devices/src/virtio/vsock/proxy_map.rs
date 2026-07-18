@@ -74,6 +74,13 @@ impl ProxyTable {
         key
     }
 
+    /// Drops every proxy. The token counter carries on: an event queued for a dropped proxy may
+    /// still arrive, and must not reach a new one.
+    pub fn clear(&mut self) {
+        self.by_id.clear();
+        self.by_token.clear();
+    }
+
     pub fn remove(&mut self, key: ProxyKey) {
         if self.get_instance(key).is_some() {
             self.by_token.remove(&key.token);
