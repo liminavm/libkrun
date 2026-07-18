@@ -55,10 +55,17 @@ impl ReaperThread {
     }
 
     fn work(&mut self) {
+        use crossbeam_channel::RecvTimeoutError;
         loop {
             let timeout = self.check_expiration();
-            if let Ok(key) = self.receiver.recv_timeout(timeout) {
-                self.released_map.insert(key, Instant::now());
+            match self.receiver.recv_timeout(timeout) {
+                Ok(key) => {
+                    self.released_map.insert(key, Instant::now());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                // All senders dropped: the muxer was torn down (device reset). Stop instead of
+                // busy-looping on the disconnected channel. See `VsockMuxer::deactivate`.
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     }
