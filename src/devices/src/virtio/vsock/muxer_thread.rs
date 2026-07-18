@@ -24,6 +24,17 @@ use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use utils::eventfd::EventFd;
 use vm_memory::GuestMemoryMmap;
 
+// Proxy tokens count up from zero and the last value is the RX queue's, so stop eventfds take
+// the values below it, one per fd: the muxer threads of consecutive activations share the epoll,
+// and the previous activation's stop eventfd is still registered and readable while the next
+// thread starts, so a thread must recognise its own stop signal, not any.
+const STOP_TOKENS_END: u64 = RX_AVAILABLE_TOKEN - 1;
+const STOP_TOKENS_START: u64 = STOP_TOKENS_END - i32::MAX as u64;
+
+fn stop_token(stop_fd: RawFd) -> u64 {
+    STOP_TOKENS_END - stop_fd as u64
+}
+
 pub struct MuxerThread {
     cid: u64,
     pub epoll: Epoll,
@@ -36,6 +47,10 @@ pub struct MuxerThread {
     unix_ipc_port_map: HashMap<u32, (PathBuf, bool)>,
     rx_available_evt: EventFd,
     starved: Mutex<HashSet<u64>>,
+    // Read end of the muxer stop eventfd, owned by `VsockMuxer`. Registered in our epoll so a device
+    // reset (suspend/resume) can wake this thread out of its blocking `epoll.wait(-1)` and stop it,
+    // before the device is re-activated with a fresh queue. See `VsockMuxer::deactivate`.
+    stop_fd: RawFd,
 }
 
 /// Draws a local port for a reverse proxy until its id is free: inserting
@@ -65,6 +80,7 @@ impl MuxerThread {
         reaper_sender: Sender<ProxyKey>,
         unix_ipc_port_map: HashMap<u32, (PathBuf, bool)>,
         rx_available_evt: EventFd,
+        stop_fd: RawFd,
     ) -> Self {
         MuxerThread {
             cid,
@@ -78,6 +94,7 @@ impl MuxerThread {
             unix_ipc_port_map,
             rx_available_evt,
             starved: Mutex::new(HashSet::new()),
+            stop_fd,
         }
     }
 
@@ -285,6 +302,13 @@ impl MuxerThread {
 
     fn work(mut self) {
         let mut thread_rng = rng();
+        // Register the stop eventfd so a device reset can wake us out of the blocking wait below.
+        let stop_token = stop_token(self.stop_fd);
+        let _ = self.epoll.ctl(
+            ControlOperation::Add,
+            self.stop_fd,
+            &EpollEvent::new(EventSet::IN, stop_token),
+        );
         self.create_listening_ipc_sockets();
         if let Err(e) = self.epoll.ctl(
             ControlOperation::Add,
@@ -294,7 +318,7 @@ impl MuxerThread {
             error!("failed to register the rx-available event: {e:?}");
         }
         let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
-        loop {
+        'poll: loop {
             if self.drain_rxq() {
                 self.interrupt.signal_used_queue();
             }
@@ -306,6 +330,21 @@ impl MuxerThread {
                 Ok(ev_cnt) => {
                     for ev in &epoll_events[0..ev_cnt] {
                         debug!("Event: ev.data={} ev.fd={:?}", ev.data(), ev.fd());
+                        // Device reset (suspend/resume): stop before touching the (soon-recreated)
+                        // queue, so a stale muxer thread can't write into freed guest RX memory.
+                        if ev.data() == stop_token {
+                            // Our eventfd stays open (and readable) until the next activation
+                            // replaces it, which is after the next thread is waiting.
+                            let _ = self.epoll.ctl(
+                                ControlOperation::Delete,
+                                self.stop_fd,
+                                &EpollEvent::default(),
+                            );
+                            break 'poll;
+                        }
+                        if (STOP_TOKENS_START..=STOP_TOKENS_END).contains(&ev.data()) {
+                            continue;
+                        }
                         if ev.data() == RX_AVAILABLE_TOKEN {
                             let _ = self.rx_available_evt.read();
                             self.resume_starved_proxies();
@@ -373,6 +412,7 @@ mod tests {
                 reaper_sender,
                 HashMap::new(),
                 EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
+                -1,
             )
         }
 

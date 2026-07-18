@@ -60,6 +60,14 @@ impl MuxerRxQ {
         }
     }
 
+    /// Drops the queued packets and per-stream credit state of a device reset, keeping what the
+    /// device was configured with: the send budget and the fault injector.
+    pub fn clear(&mut self) {
+        self.q.clear();
+        self.synced = true;
+        self.stream_credit.clear();
+    }
+
     // Keep the latest counter even if the guest has supplied no RX buffers.
     pub fn stage_stream_credit(&mut self, id: u64, fwd_cnt: u32, request: bool) {
         let pending = self.stream_credit.entry(id).or_default();
