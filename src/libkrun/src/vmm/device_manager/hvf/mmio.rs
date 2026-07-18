@@ -77,6 +77,9 @@ pub struct MMIODeviceManager {
     mmio_base: u64,
     irqs: IrqAllocator,
     device_info: Vec<(DeviceType, MMIODeviceInfo)>,
+    /// Handle to the live PL061 GPIO device (M9 snapshot save/restore of its register file, and
+    /// wake injection). `None` until `register_mmio_gpio` runs (macOS/aarch64 only).
+    pub gpio: Option<Arc<Mutex<devices::legacy::Gpio>>>,
 }
 
 impl MMIODeviceManager {
@@ -91,6 +94,7 @@ impl MMIODeviceManager {
             irqs,
             bus: devices::Bus::new(),
             device_info: Vec::new(),
+            gpio: None,
         }
     }
 
@@ -239,6 +243,10 @@ impl MMIODeviceManager {
             gpio.set_intc(intc);
             gpio.set_irq_line(irq);
         }
+
+        // Keep a typed handle for M9 snapshot save/restore of the register file + wake injection,
+        // before the Arc is coerced to `dyn BusDevice` and moved into the bus.
+        self.gpio = Some(gpio.clone());
 
         self.bus
             .insert(gpio, self.mmio_base, MMIO_LEN)
