@@ -727,6 +727,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
         None,
         sender.clone(),
         device_manager,
+        None,
     )
     .map_err(configuration_error)?;
 
