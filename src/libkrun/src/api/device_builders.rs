@@ -2421,6 +2421,8 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
         ctx.vmm
             .set_gpu_resize_handle(inner.lock().unwrap().display_resize_handle());
 
+        // limina M9.3: keep a handle to the device for GPU snapshot/replay round-trips.
+        ctx.vmm.set_gpu_device(inner.clone());
         ctx.register(inner)
     }
 }
