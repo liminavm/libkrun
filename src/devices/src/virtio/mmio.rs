@@ -7,6 +7,7 @@
 
 use std::fmt::{Display, Formatter};
 use std::io;
+use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::device::{InterruptHandler, InterruptType, VirtioTransportState};
@@ -625,6 +626,10 @@ impl BusDevice for MmioTransport {
                             return self.locked_device().sync_queue(v);
                         }
                         if let Some(eventfd) = self.state.queue_evts().get(v as usize) {
+                            // limina wake-probe: stamp the doorbell BEFORE the eventfd write, so
+                            // the worker's `kick -> wake` covers the wake itself. No-op (one
+                            // never-matching relaxed load) unless LIMINA_WAKE_PROBE=1.
+                            super::wake_probe::kick(eventfd.as_raw_fd());
                             eventfd.write(1).unwrap();
                         } else {
                             warn!("invalid queue index for notification: {v}");
