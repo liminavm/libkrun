@@ -1540,6 +1540,8 @@ impl<'vmm> AttachDevice<'vmm> for BalloonDevice {
         let mut balloon = devices::virtio::Balloon::new(
             self.free_page_reporting,
             self.deflate_on_oom,
+            #[cfg(target_os = "macos")]
+            ctx.vmm.released_ram.clone(),
         )
         .map_err(|e| {
             ConfigurationError::Internal(format!("cannot create the balloon device: {e:?}").into())
