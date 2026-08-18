@@ -538,6 +538,7 @@ impl GtkDisplayBackend {
                     move_cursor: None,
                     present_surface: None,
                     release_surface: None,
+                    guest_driver_ready: None,
                 },
             },
         }
