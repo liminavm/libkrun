@@ -58,6 +58,7 @@ impl Vsock {
         tsi_flags: TsiFlags,
         proxy_limit: Option<usize>,
         send_queue_budget: Option<usize>,
+        timesync: bool,
     ) -> super::Result<Vsock> {
         Ok(Vsock {
             cid,
@@ -68,6 +69,7 @@ impl Vsock {
                 tsi_flags,
                 proxy_limit,
                 send_queue_budget,
+                timesync,
             )?,
             queue_rx: None,
             queue_tx: None,
