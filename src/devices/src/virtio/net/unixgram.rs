@@ -226,6 +226,11 @@ impl NetBackend for Unixgram {
         self.fd.as_raw_fd()
     }
 
+    /// With `vnet_hdr` the peer writes the header and its flags are the peer's to set.
+    fn synthesizes_vnet_hdr(&self) -> bool {
+        !self.vnet_hdr
+    }
+
     #[cfg(target_os = "macos")]
     fn write_retry_delay_us(&self) -> u64 {
         50

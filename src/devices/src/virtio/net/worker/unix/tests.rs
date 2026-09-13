@@ -118,6 +118,7 @@ impl<'a> TestWorker<'a> {
             rx_frame_buf: [0; MAX_BUFFER_SIZE],
             rx_frame_buf_len: 0,
             rx_has_deferred_frame: false,
+            rx_data_valid: false,
             tx_iovec: Vec::new(),
             tx_frame_buf: [0; MAX_BUFFER_SIZE],
             tx_frame_len: 0,
