@@ -189,6 +189,8 @@ pub struct VsockMuxer {
     rx_available_evt: EventFd,
     /// Optional cap on live proxies, guarding the VMM's file descriptors.
     proxy_limit: Option<usize>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    timesync: bool,
     // Per-activation thread stop signals, so a device reset (suspend/resume) tears the current
     // activation's threads down before the device is re-activated with a fresh queue — otherwise a
     // stale timesync/muxer thread keeps writing into the recreated guest RX ring. Fire-and-forget:
@@ -205,6 +207,7 @@ impl VsockMuxer {
         tsi_flags: TsiFlags,
         proxy_limit: Option<usize>,
         send_queue_budget: Option<usize>,
+        timesync: bool,
     ) -> super::Result<Self> {
         if let Some(map) = &mut unix_ipc_port_map {
             let needs_cwd = map
@@ -238,6 +241,7 @@ impl VsockMuxer {
             rx_available_evt: EventFd::new(utils::eventfd::EFD_NONBLOCK)
                 .map_err(VsockError::EventFd)?,
             proxy_limit,
+            timesync,
             timesync_stop: None,
             muxer_stop: None,
         })
@@ -254,7 +258,7 @@ impl VsockMuxer {
         self.interrupt = Some(interrupt.clone());
 
         #[cfg(target_os = "macos")]
-        {
+        if self.timesync {
             let stop = Arc::new(AtomicBool::new(false));
             let timesync = TimesyncThread::new(
                 self.cid,
@@ -1492,6 +1496,7 @@ mod stream_tests {
             TsiFlags::empty(),
             None,
             None,
+            true,
         )
         .unwrap();
         let mut listener = UnixAcceptorProxy::new(0, &path.0, host_port).unwrap();
@@ -1683,7 +1688,7 @@ mod stream_tests {
 
         for replace_listener in [false, true] {
             let mut muxer =
-                VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap();
+                VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None, true).unwrap();
             let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
             let queue = Arc::new(Mutex::new(VirtQueue::new(8)));
             let insert_listener = |request_id| {
@@ -1787,6 +1792,7 @@ mod stream_tests {
                 TsiFlags::empty(),
                 None,
                 None,
+                true,
             )
             .unwrap();
             let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
@@ -1959,7 +1965,7 @@ mod protected_path_tests {
                 tsi_wire::SERVICE_INET | tsi_wire::SERVICE_UNIX | tsi_wire::SERVICE_ICMP,
             ),
         ] {
-            let mut muxer = VsockMuxer::new(3, None, None, flags, None, None).unwrap();
+            let mut muxer = VsockMuxer::new(3, None, None, flags, None, None, true).unwrap();
             let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
             muxer.mem = Some(mem.clone());
             muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
@@ -1979,7 +1985,8 @@ mod protected_path_tests {
 
     #[test]
     fn unknown_oneway_control_has_no_reply() {
-        let mut muxer = VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap();
+        let mut muxer =
+            VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None, true).unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
         muxer.mem = Some(mem.clone());
         muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
@@ -2015,7 +2022,8 @@ mod protected_path_tests {
 
     #[test]
     fn create_reply_reports_emfile_when_proxy_limit_is_reached() {
-        let mut muxer = VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap();
+        let mut muxer =
+            VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None, true).unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
         muxer.mem = Some(mem.clone());
         muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
@@ -2042,6 +2050,7 @@ mod protected_path_tests {
             TsiFlags::empty(),
             Some(0),
             None,
+            true,
         )
         .unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
@@ -2087,6 +2096,7 @@ mod protected_path_tests {
             TsiFlags::empty(),
             None,
             None,
+            true,
         )
         .unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
@@ -2146,6 +2156,7 @@ mod protected_path_tests {
             TsiFlags::HIJACK_UNIX,
             None,
             None,
+            true,
         )
         .unwrap();
         let addr = guest_unix_addr(b"/run/krun-init.sock\0suffix");
@@ -2172,6 +2183,7 @@ mod protected_path_tests {
             TsiFlags::empty(),
             None,
             None,
+            true,
         )
         .unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
@@ -2237,6 +2249,7 @@ mod protected_path_tests {
             TsiFlags::HIJACK_UNIX,
             None,
             None,
+            true,
         )
         .unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
@@ -2339,6 +2352,7 @@ mod protected_path_tests {
             TsiFlags::HIJACK_UNIX,
             None,
             None,
+            true,
         )
         .unwrap();
         std::env::set_current_dir(std::env::temp_dir()).unwrap();
@@ -2420,7 +2434,7 @@ mod protected_path_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let mut muxer =
-                VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap();
+                VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None, true).unwrap();
             let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
             muxer.mem = Some(mem.clone());
             muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
@@ -2472,5 +2486,38 @@ mod protected_path_tests {
             rx.recv_timeout(Duration::from_secs(10))
                 .expect("request handler deadlocked on the proxy map lock")
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::legacy::DummyIrqChip;
+    use vm_memory::GuestAddress;
+
+    fn activated_muxer(timesync: bool) -> VsockMuxer {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "vsock-test".to_string()).unwrap();
+        let queue = Arc::new(Mutex::new(VirtQueue::new(16)));
+        let mut muxer =
+            VsockMuxer::new(3, None, None, TsiFlags::empty(), None, None, timesync).unwrap();
+        muxer.activate(mem, queue, interrupt);
+        muxer
+    }
+
+    #[test]
+    fn timesync_disabled_spawns_no_timesync_thread() {
+        let mut muxer = activated_muxer(false);
+        assert!(muxer.timesync_stop.is_none());
+        muxer.deactivate();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn timesync_enabled_spawns_the_timesync_thread() {
+        let mut muxer = activated_muxer(true);
+        assert!(muxer.timesync_stop.is_some());
+        muxer.deactivate();
     }
 }
