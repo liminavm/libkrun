@@ -1775,6 +1775,7 @@ pub struct VsockDevice {
     unix_ipc_port_map: HashMap<u32, (PathBuf, bool)>,
     proxy_limit: Option<usize>,
     send_queue_budget: Option<usize>,
+    timesync: bool,
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(send))]
@@ -1801,6 +1802,7 @@ impl VsockDevice {
             unix_ipc_port_map: HashMap::new(),
             proxy_limit: None,
             send_queue_budget: None,
+            timesync: true,
         })
     }
 
@@ -1845,6 +1847,16 @@ impl VsockDevice {
 
 impl sealed::Device for VsockDevice {}
 
+impl VsockDevice {
+    /// Send the guest a wall-clock datagram on port 123 every minute (macOS only). On by
+    /// default; only a guest listening there, such as libkrun's init, uses it, and any other
+    /// guest resets each one.
+    pub fn timesync(mut self, enabled: bool) -> Self {
+        self.timesync = enabled;
+        self
+    }
+}
+
 #[cfg_attr(feature = "ffi", ffier::export)]
 impl<'vmm> AttachDevice<'vmm> for VsockDevice {
     #[cfg_attr(feature = "ffi", ffier(skip))]
@@ -1863,6 +1875,7 @@ impl<'vmm> AttachDevice<'vmm> for VsockDevice {
             self.tsi_flags,
             self.proxy_limit,
             self.send_queue_budget,
+            self.timesync,
         )
         .map_err(|e| {
             ConfigurationError::Internal(format!("cannot create the vsock device: {e:?}").into())
