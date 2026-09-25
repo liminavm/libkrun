@@ -86,3 +86,7 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 tempfile = "3.27"
+
+# `cfg(kani)` gates the proofs `cargo kani` runs (limina's docs/design/in-crate-checkers.md).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
