@@ -2331,6 +2331,11 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
             inner.lock().unwrap().set_shm_mapping(Arc::clone(region));
         }
 
+        // limina: capture the runtime display-resize handle before the device is moved into the
+        // bus, so limina-vmm can apply window-resize requests to the live device.
+        ctx.vmm
+            .set_gpu_resize_handle(inner.lock().unwrap().display_resize_handle());
+
         ctx.register(inner)
     }
 }
