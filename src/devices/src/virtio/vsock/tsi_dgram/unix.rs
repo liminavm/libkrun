@@ -570,52 +570,54 @@ pub(crate) fn send_datagram(
     };
     #[cfg(target_os = "linux")]
     let destination = Some(&addr);
-    let result = if let Some(info) = info {
-        let iov = [IoSlice::new(data)];
-        if proxy.family == AddressFamily::Inet {
-            let control = libc::in_pktinfo {
-                ipi_ifindex: 0,
-                ipi_spec_dst: libc::in_addr {
-                    s_addr: u32::from_ne_bytes(info.address[..4].try_into().unwrap()),
-                },
-                ipi_addr: libc::in_addr { s_addr: 0 },
-            };
-            send_message(
-                proxy.fd.as_raw_fd(),
-                &iov,
-                &[ControlMessage::Ipv4PacketInfo(&control)],
-                flags,
-                destination,
-            )
+    let result = crate::virtio::vsock::retry_transient_efault_nix(|| {
+        if let Some(info) = &info {
+            let iov = [IoSlice::new(data)];
+            if proxy.family == AddressFamily::Inet {
+                let control = libc::in_pktinfo {
+                    ipi_ifindex: 0,
+                    ipi_spec_dst: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(info.address[..4].try_into().unwrap()),
+                    },
+                    ipi_addr: libc::in_addr { s_addr: 0 },
+                };
+                send_message(
+                    proxy.fd.as_raw_fd(),
+                    &iov,
+                    &[ControlMessage::Ipv4PacketInfo(&control)],
+                    flags,
+                    destination,
+                )
+            } else {
+                let control = libc::in6_pktinfo {
+                    ipi6_addr: libc::in6_addr {
+                        s6_addr: info.address,
+                    },
+                    ipi6_ifindex: 0,
+                };
+                send_message(
+                    proxy.fd.as_raw_fd(),
+                    &iov,
+                    &[ControlMessage::Ipv6PacketInfo(&control)],
+                    flags,
+                    destination,
+                )
+            }
         } else {
-            let control = libc::in6_pktinfo {
-                ipi6_addr: libc::in6_addr {
-                    s6_addr: info.address,
-                },
-                ipi6_ifindex: 0,
-            };
+            #[cfg(target_os = "linux")]
+            {
+                sendto(proxy.fd.as_raw_fd(), data, &addr, flags)
+            }
+            #[cfg(target_os = "macos")]
             send_message(
                 proxy.fd.as_raw_fd(),
-                &iov,
-                &[ControlMessage::Ipv6PacketInfo(&control)],
+                &[IoSlice::new(data)],
+                &[],
                 flags,
                 destination,
             )
         }
-    } else {
-        #[cfg(target_os = "linux")]
-        {
-            sendto(proxy.fd.as_raw_fd(), data, &addr, flags)
-        }
-        #[cfg(target_os = "macos")]
-        send_message(
-            proxy.fd.as_raw_fd(),
-            &[IoSlice::new(data)],
-            &[],
-            flags,
-            destination,
-        )
-    };
+    });
     match result {
         Ok(_) => {
             proxy.tx_cnt += Wrapping(wire_len);
