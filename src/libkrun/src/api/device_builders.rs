@@ -2030,6 +2030,10 @@ export_bitflags! {
             /// if the caller also passes the matching virtio-net feature bits
             /// (`VIRTIO_NET_F_HOST_TSO4`, `VIRTIO_NET_F_CSUM`, ...) in `features`.
             const VNET_HDR = 2;
+            /// The proxy's frames already carry correct checksums (it builds them in its own
+            /// network stack), so a guest that negotiated GUEST_CSUM may skip verifying them.
+            /// Never pass it for a proxy that relays frames from a wire.
+            const CSUM_VALID = 1 << 2;
         }
     }
 }
@@ -2070,6 +2074,7 @@ impl NetDevice {
             ),
             mac,
             features,
+            flags,
         )
     }
 
@@ -2095,6 +2100,7 @@ impl NetDevice {
             VirtioNetBackend::UnixgramFd(fd, flags.contains(NetFlags::VNET_HDR)),
             mac,
             features,
+            flags,
         )
     }
 
@@ -2115,6 +2121,7 @@ impl NetDevice {
             VirtioNetBackend::UnixstreamPath(PathBuf::from(path)),
             mac,
             features,
+            flags,
         )
     }
 
@@ -2133,7 +2140,7 @@ impl NetDevice {
     ) -> Result<Self, ConfigurationError> {
         use devices::virtio::net::device::VirtioNetBackend;
         Self::check_stream_flags(flags)?;
-        Self::new_inner(id, VirtioNetBackend::UnixstreamFd(fd), mac, features)
+        Self::new_inner(id, VirtioNetBackend::UnixstreamFd(fd), mac, features, flags)
     }
 
     // FIXME: use #[cfg(target_os = "linux")] on the method once the TAP test
@@ -2154,6 +2161,8 @@ impl NetDevice {
                 VirtioNetBackend::Tap(tap_name.to_string()),
                 mac,
                 features,
+                // A tap relays the host kernel's own header; its flags are the kernel's to set.
+                NetFlags::empty(),
             )
         }
         #[cfg(not(target_os = "linux"))]
@@ -2177,7 +2186,13 @@ impl NetDevice {
     ) -> Result<Self, ConfigurationError> {
         use devices::virtio::net::device::VirtioNetBackend;
         Self::check_stream_flags(flags)?;
-        Self::new_inner(id, VirtioNetBackend::UnixstreamFd(socket), mac, features)
+        Self::new_inner(
+            id,
+            VirtioNetBackend::UnixstreamFd(socket),
+            mac,
+            features,
+            flags,
+        )
     }
 }
 
@@ -2198,11 +2213,18 @@ impl NetDevice {
         backend: devices::virtio::net::device::VirtioNetBackend,
         mac: [u8; 6],
         features: u32,
+        flags: NetFlags,
     ) -> Result<Self, ConfigurationError> {
-        let net =
-            devices::virtio::Net::new(id.to_string(), backend, mac, features).map_err(|e| {
-                ConfigurationError::Internal(format!("cannot create the net device: {e:?}").into())
-            })?;
+        let net = devices::virtio::Net::new(
+            id.to_string(),
+            backend,
+            mac,
+            features,
+            flags.contains(NetFlags::CSUM_VALID),
+        )
+        .map_err(|e| {
+            ConfigurationError::Internal(format!("cannot create the net device: {e:?}").into())
+        })?;
         Ok(Self {
             inner: Arc::new(Mutex::new(net)),
         })
