@@ -1536,6 +1536,10 @@ impl<'vmm> AttachDevice<'vmm> for BalloonDevice {
                 })?;
         }
         ctx.subscribe_events(self.inner.clone())?;
+        // limina: capture the balloon control handle before the device is moved into the bus, so
+        // limina-vmm can drive the dynamic-memory target on the live device (M6).
+        ctx.vmm
+            .set_balloon_control_handle(self.inner.lock().unwrap().balloon_control_handle());
         ctx.register(self.inner)
     }
 }
