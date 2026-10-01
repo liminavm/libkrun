@@ -1,13 +1,12 @@
 mod device;
 mod protocol;
-pub(crate) mod virtio_gpu;
+mod virtio_gpu;
 mod worker;
 
 use super::descriptor_utils::Error as DescriptorError;
 
 pub use self::defs::uapi::VIRTIO_ID_GPU as TYPE_GPU;
 pub use self::device::Gpu;
-pub use self::virtio_gpu::GpuBackendConfig;
 
 mod defs {
     pub const GPU_DEV_ID: &str = "virtio_gpu";
@@ -56,12 +55,6 @@ pub enum GpuError {
     WriteDescriptor(std::io::Error),
     /// Error reading Guest Memory,
     GuestMemory,
-    #[cfg(target_os = "linux")]
-    CrossDomainRequired,
-    #[cfg(target_os = "linux")]
-    CrossDomainPathUnavailable,
-    #[cfg(target_os = "linux")]
-    DrmRenderNodeWithCrossDomain,
 }
 
 type Result<T> = std::result::Result<T, GpuError>;

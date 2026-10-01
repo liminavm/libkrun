@@ -21,7 +21,7 @@ use super::super::{DeviceQueue, GpuError, Queue as VirtQueue};
 use super::protocol::{
     GpuCommand, GpuResponse, VirtioGpuResult, virtio_gpu_ctrl_hdr, virtio_gpu_mem_entry,
 };
-use super::virtio_gpu::{GpuBackendConfig, VirtioGpu};
+use super::virtio_gpu::VirtioGpu;
 use crate::display::DisplayInfo;
 use crate::virtio::fs::ExportTable;
 use crate::virtio::gpu::protocol::{VIRTIO_GPU_FLAG_FENCE, VIRTIO_GPU_FLAG_INFO_RING_IDX};
@@ -36,6 +36,7 @@ pub struct Worker {
     mem: GuestMemoryMmap,
     interrupt: InterruptTransport,
     shm_region: VirtioShmRegion,
+    virgl_flags: u32,
     #[cfg(target_os = "macos")]
     map_sender: Sender<WorkerMessage>,
     export_table: Option<ExportTable>,
@@ -50,6 +51,7 @@ impl Worker {
         mem: GuestMemoryMmap,
         interrupt: InterruptTransport,
         shm_region: VirtioShmRegion,
+        virgl_flags: u32,
         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
         export_table: Option<ExportTable>,
         displays: Box<[DisplayInfo]>,
@@ -69,6 +71,7 @@ impl Worker {
             mem,
             interrupt,
             shm_region,
+            virgl_flags,
             #[cfg(target_os = "macos")]
             map_sender,
             export_table,
@@ -77,19 +80,19 @@ impl Worker {
         }
     }
 
-    pub fn run(self, backend_config: GpuBackendConfig) {
+    pub fn run(self) {
         thread::Builder::new()
             .name("gpu worker".into())
-            .spawn(|| self.work(backend_config))
+            .spawn(|| self.work())
             .unwrap();
     }
 
-    fn work(mut self, backend_config: GpuBackendConfig) {
+    fn work(mut self) {
         let mut virtio_gpu = VirtioGpu::new(
             self.mem.clone(),
             self.control_queue.clone(),
             self.interrupt.clone(),
-            backend_config,
+            self.virgl_flags,
             #[cfg(target_os = "macos")]
             self.map_sender.clone(),
             self.export_table.take(),
@@ -159,13 +162,7 @@ impl Worker {
             }
             GpuCommand::TransferToHost2d(info) => {
                 let resource_id = info.resource_id;
-                let transfer = Transfer3D::new_2d(
-                    info.r.x,
-                    info.r.y,
-                    info.r.width,
-                    info.r.height,
-                    info.offset,
-                );
+                let transfer = Transfer3D::new_2d(info.r.x, info.r.y, info.r.width, info.r.height);
                 virtio_gpu.transfer_write(0, resource_id, transfer)
             }
             GpuCommand::ResourceAttachBacking(info) => {
