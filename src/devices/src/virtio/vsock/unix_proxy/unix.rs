@@ -96,7 +96,7 @@ fn send_host(fd: RawFd, buf: &[u8]) -> Result<usize, Errno> {
 
     let mut sent = 0;
     while sent < buf.len() {
-        match send(fd, &buf[sent..], flags) {
+        match crate::virtio::vsock::retry_transient_efault_nix(|| send(fd, &buf[sent..], flags)) {
             Ok(n) => sent += n,
             Err(Errno::EINTR) => continue,
             Err(Errno::EAGAIN) => break,
@@ -185,11 +185,13 @@ pub(crate) fn recv_to_pkt(
             return Ok(RecvPkt::WaitForCredit);
         }
 
-        match recv(
-            proxy.fd.as_raw_fd(),
-            &mut buf[..max_len],
-            MsgFlags::MSG_DONTWAIT,
-        ) {
+        match crate::virtio::vsock::retry_transient_efault_nix(|| {
+            recv(
+                proxy.fd.as_raw_fd(),
+                &mut buf[..max_len],
+                MsgFlags::MSG_DONTWAIT,
+            )
+        }) {
             Ok(cnt) => {
                 debug!("recv cnt={cnt}");
                 if cnt > 0 {
