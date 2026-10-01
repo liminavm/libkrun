@@ -48,6 +48,8 @@ pub use device_builders::PermissionSemantics;
 pub use device_builders::RngDevice;
 #[cfg(target_os = "linux")]
 pub use device_builders::RtcDevice;
+#[cfg(feature = "snd")]
+pub use device_builders::SndDevice;
 #[cfg(all(feature = "vhost-user", target_os = "linux"))]
 pub use device_builders::VhostUserDevice;
 pub use device_builders::{AttachDevice, DeviceManager, MmioDeviceManager, TsiFlags, VsockDevice};
