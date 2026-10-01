@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use utils::windows::RawFd;
 
 use super::super::Queue as VirtQueue;
+use super::super::queue::DescriptorChain;
 use super::TsiFlags;
 use super::VsockError;
 use super::defs;
@@ -122,6 +123,38 @@ pub enum MuxerRx {
     },
 }
 
+/// Pop the next RX buffer. With EVENT_IDX the guest announces a refill only when its avail index
+/// passes the `avail_event` the device publishes, so a ring found empty publishes the device's
+/// position before giving up, and takes a buffer that raced the publish.
+pub(crate) fn pop_rx<'a>(
+    queue: &mut VirtQueue,
+    mem: &'a GuestMemoryMmap,
+) -> Option<DescriptorChain<'a>> {
+    queue
+        .pop(mem)
+        .or_else(|| match queue.enable_notification(mem) {
+            Ok(true) => queue.pop(mem),
+            _ => None,
+        })
+}
+
+/// Interrupt the guest for the RX buffers used since the last check, unless EVENT_IDX says it is
+/// not waiting for them yet.
+pub(crate) fn signal_rx(
+    queue: &Mutex<VirtQueue>,
+    mem: &GuestMemoryMmap,
+    interrupt: &InterruptTransport,
+) {
+    if queue
+        .lock()
+        .unwrap()
+        .needs_notification(mem)
+        .unwrap_or(true)
+    {
+        interrupt.signal_used_queue();
+    }
+}
+
 /// Deliver a packet to the guest, borrowing a free RX buffer when available
 /// and queueing it in the rxq otherwise. Returns whether the packet was
 /// delivered or queued; a full rxq means the packet is lost.
@@ -139,7 +172,7 @@ pub fn push_packet(
     let mut delivered = !packets.is_empty();
     for rx in packets {
         let mut queue = queue_mutex.lock().unwrap();
-        if let Some(head) = queue.pop(mem) {
+        if let Some(head) = pop_rx(&mut queue, mem) {
             match VsockPacket::from_rx_virtq_head(&head) {
                 Ok(mut pkt) => {
                     rx_to_pkt(cid, rx, &mut pkt);
@@ -435,9 +468,10 @@ impl VsockMuxer {
         }
 
         if update.signal_queue
-            && let Some(interrupt) = &self.interrupt
+            && let (Some(interrupt), Some(queue), Some(mem)) =
+                (&self.interrupt, &self.queue, &self.mem)
         {
-            interrupt.signal_used_queue();
+            signal_rx(queue, mem, interrupt);
         }
     }
 

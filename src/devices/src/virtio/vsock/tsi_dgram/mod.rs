@@ -7,6 +7,7 @@ use windows_sys::Win32::Networking::WinSock::LPFN_WSARECVMSG;
 
 use super::super::Queue as VirtQueue;
 use super::defs::uapi;
+use super::muxer::pop_rx;
 use super::muxer_rxq::MuxerRxQ;
 use super::packet::{
     TsiAcceptReq, TsiBindReq, TsiConnectReq, TsiDatagram, TsiProxyCreate, VsockPacket,
@@ -135,7 +136,7 @@ impl TsiDgramProxy {
                 }
             }
 
-            let Some(head) = queue.pop(&self.mem) else {
+            let Some(head) = pop_rx(&mut queue, &self.mem) else {
                 // Out of guest buffers, possibly mid-datagram.
                 break;
             };

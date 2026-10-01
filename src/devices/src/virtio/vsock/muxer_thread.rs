@@ -8,7 +8,7 @@ use std::thread;
 use utils::windows::{AsRawFd, RawFd};
 
 use super::super::Queue as VirtQueue;
-use super::muxer::{MuxerRx, push_packet};
+use super::muxer::{MuxerRx, pop_rx, push_packet, signal_rx};
 use super::muxer_rxq::{MuxerRxQ, rx_to_pkt};
 use super::packet::VsockPacket;
 use super::proxy::{NewProxyType, Proxy, ProxyRemoval, ProxyUpdate};
@@ -104,7 +104,7 @@ impl MuxerThread {
         let mut drained = false;
 
         while !rxq.is_empty() {
-            let Some(head) = queue.pop(&self.mem) else {
+            let Some(head) = pop_rx(&mut queue, &self.mem) else {
                 break;
             };
             let used_len = if let Ok(mut pkt) = VsockPacket::from_rx_virtq_head(&head) {
@@ -232,7 +232,7 @@ impl MuxerThread {
 
         if should_signal {
             debug!("signal IRQ");
-            self.interrupt.signal_used_queue();
+            signal_rx(&self.queue, &self.mem, &self.interrupt);
         }
     }
 
@@ -312,7 +312,7 @@ impl MuxerThread {
         let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
         'poll: loop {
             if self.drain_rxq() {
-                self.interrupt.signal_used_queue();
+                signal_rx(&self.queue, &self.mem, &self.interrupt);
             }
 
             match self
