@@ -1464,18 +1464,17 @@ impl<'vmm> AttachDevice<'vmm> for ConsoleDevice<'vmm> {
 /// A virtio balloon device for dynamic memory management.
 #[cfg(not(feature = "tee"))]
 pub struct BalloonDevice {
-    pub(crate) inner: Arc<Mutex<devices::virtio::Balloon>>,
+    free_page_reporting: bool,
+    free_page_reporting_mode: FreePageReportingMode,
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(send, cfg = "not(feature = \"tee\")"))]
 #[cfg_attr(not(feature = "ffi"), cfg(not(feature = "tee")))]
 impl BalloonDevice {
     pub fn new() -> Result<Self, ConfigurationError> {
-        let balloon = devices::virtio::Balloon::new().map_err(|e| {
-            ConfigurationError::Internal(format!("cannot create the balloon device: {e:?}").into())
-        })?;
         Ok(Self {
-            inner: Arc::new(Mutex::new(balloon)),
+            free_page_reporting: false,
+            free_page_reporting_mode: FreePageReportingMode::Default,
         })
     }
 
@@ -1492,13 +1491,19 @@ impl BalloonDevice {
     /// Other platforms don't implement [`FreePageReportingMode::Replace`], and use
     /// [`FreePageReportingMode::Default`] instead.
     pub fn set_free_page_reporting_mode(&mut self, mode: FreePageReportingMode) {
-        #[cfg(target_os = "macos")]
-        self.inner
-            .lock()
-            .unwrap()
-            .set_free_page_reporting_mode(mode);
-        #[cfg(not(target_os = "macos"))]
-        let _ = mode;
+        self.free_page_reporting_mode = mode;
+    }
+}
+
+#[cfg(not(feature = "tee"))]
+impl BalloonDevice {
+    /// limina: advertise `VIRTIO_BALLOON_F_REPORTING` (FRQ fast-reclaim) to the guest. **Default
+    /// false**: a Linux guest with page-reporting enabled use-after-frees the reporting virtqueue on
+    /// suspend-to-idle (upstream `virtballoon_freeze` bug) and wedges. Enable only for enhanced-tier
+    /// guests carrying the kernel fix. See `devices::virtio::Balloon::new`.
+    pub fn free_page_reporting(mut self, enabled: bool) -> Self {
+        self.free_page_reporting = enabled;
+        self
     }
 }
 
@@ -1512,8 +1517,7 @@ impl<'vmm> AttachDevice<'vmm> for BalloonDevice {
     fn requirements(&self) -> DeviceRequirements {
         DeviceRequirements {
             #[cfg(target_os = "macos")]
-            replaces_guest_ram: self.inner.lock().unwrap().free_page_reporting_mode()
-                == FreePageReportingMode::Replace,
+            replaces_guest_ram: self.free_page_reporting_mode == FreePageReportingMode::Replace,
             ..Default::default()
         }
     }
@@ -1523,9 +1527,12 @@ impl<'vmm> AttachDevice<'vmm> for BalloonDevice {
         self: Box<Self>,
         ctx: &mut AttachContext<'_, 'vmm>,
     ) -> Result<(), ConfigurationError> {
+        let mut balloon = devices::virtio::Balloon::new(self.free_page_reporting).map_err(|e| {
+            ConfigurationError::Internal(format!("cannot create the balloon device: {e:?}").into())
+        })?;
         #[cfg(target_os = "macos")]
         {
-            let mut balloon = self.inner.lock().unwrap();
+            balloon.set_free_page_reporting_mode(self.free_page_reporting_mode);
             balloon.set_guest_ram_in_blocks(ctx.guest_ram_in_blocks());
             balloon
                 .set_map_sender(ctx.map_sender().expect("macOS requires map_sender"))
@@ -1535,12 +1542,13 @@ impl<'vmm> AttachDevice<'vmm> for BalloonDevice {
                     )
                 })?;
         }
-        ctx.subscribe_events(self.inner.clone())?;
+        let inner = Arc::new(Mutex::new(balloon));
+        ctx.subscribe_events(inner.clone())?;
         // limina: capture the balloon control handle before the device is moved into the bus, so
         // limina-vmm can drive the dynamic-memory target on the live device (M6).
         ctx.vmm
-            .set_balloon_control_handle(self.inner.lock().unwrap().balloon_control_handle());
-        ctx.register(self.inner)
+            .set_balloon_control_handle(inner.lock().unwrap().balloon_control_handle());
+        ctx.register(inner)
     }
 }
 
