@@ -30,6 +30,9 @@ ifeq ($(TDX),1)
     VARIANT = -tdx
     FEATURE_FLAGS := --features tdx
 endif
+ifeq ($(VIRGL_RESOURCE_MAP2),1)
+	FEATURE_FLAGS += --features virgl_resource_map2
+endif
 # Test targets require the block device (BLK) feature for FreeBSD disk tests,
 # the NET feature for gvproxy-based network tests and the INPUT feature for
 # virtio-input tests. The FFI feature (weak linking tests) is enabled by
@@ -61,12 +64,6 @@ ifeq ($(NET),1)
 endif
 ifeq ($(GPU),1)
     FEATURE_FLAGS += --features gpu
-endif
-ifeq ($(VIRGLRENDERER),1)
-    FEATURE_FLAGS += --features gpu-virglrenderer
-endif
-ifeq ($(GFXSTREAM),1)
-    FEATURE_FLAGS += --features gpu-gfxstream
 endif
 ifeq ($(INPUT),1)
     FEATURE_FLAGS += --features input
