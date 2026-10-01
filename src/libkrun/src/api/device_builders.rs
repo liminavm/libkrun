@@ -1466,6 +1466,7 @@ impl<'vmm> AttachDevice<'vmm> for ConsoleDevice<'vmm> {
 pub struct BalloonDevice {
     free_page_reporting: bool,
     free_page_reporting_mode: FreePageReportingMode,
+    deflate_on_oom: bool,
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(send, cfg = "not(feature = \"tee\")"))]
@@ -1475,6 +1476,7 @@ impl BalloonDevice {
         Ok(Self {
             free_page_reporting: false,
             free_page_reporting_mode: FreePageReportingMode::Default,
+            deflate_on_oom: false,
         })
     }
 
@@ -1505,6 +1507,14 @@ impl BalloonDevice {
         self.free_page_reporting = enabled;
         self
     }
+
+    /// limina: advertise `VIRTIO_BALLOON_F_DEFLATE_ON_OOM`. **Default false** (transparent
+    /// balloon accounting — see the AVAIL_FEATURES comment in devices::virtio::balloon):
+    /// the per-VM escape hatch re-advertises the guest kernel's OOM deflate net.
+    pub fn deflate_on_oom(mut self, enabled: bool) -> Self {
+        self.deflate_on_oom = enabled;
+        self
+    }
 }
 
 #[cfg(not(feature = "tee"))]
@@ -1527,7 +1537,11 @@ impl<'vmm> AttachDevice<'vmm> for BalloonDevice {
         self: Box<Self>,
         ctx: &mut AttachContext<'_, 'vmm>,
     ) -> Result<(), ConfigurationError> {
-        let mut balloon = devices::virtio::Balloon::new(self.free_page_reporting).map_err(|e| {
+        let mut balloon = devices::virtio::Balloon::new(
+            self.free_page_reporting,
+            self.deflate_on_oom,
+        )
+        .map_err(|e| {
             ConfigurationError::Internal(format!("cannot create the balloon device: {e:?}").into())
         })?;
         #[cfg(target_os = "macos")]
