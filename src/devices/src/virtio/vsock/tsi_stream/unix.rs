@@ -330,11 +330,13 @@ pub(crate) fn recv_to_pkt(
             return Ok(RecvPkt::WaitForCredit);
         }
 
-        match recv(
-            proxy.fd.as_raw_fd(),
-            &mut buf[..max_len],
-            MsgFlags::MSG_DONTWAIT,
-        ) {
+        match crate::virtio::vsock::retry_transient_efault_nix(|| {
+            recv(
+                proxy.fd.as_raw_fd(),
+                &mut buf[..max_len],
+                MsgFlags::MSG_DONTWAIT,
+            )
+        }) {
             Ok(cnt) => {
                 debug!("recv cnt={cnt}");
                 if cnt > 0 {
@@ -358,7 +360,8 @@ pub(crate) fn try_write(fd: &OwnedFd, buf: &[u8]) -> io::Result<usize> {
     let flags = MsgFlags::empty();
     #[cfg(target_os = "linux")]
     let flags = MsgFlags::MSG_NOSIGNAL;
-    send(fd.as_raw_fd(), buf, flags).map_err(|e| e.into())
+    crate::virtio::vsock::retry_transient_efault_nix(|| send(fd.as_raw_fd(), buf, flags))
+        .map_err(|e| e.into())
 }
 
 pub(crate) fn is_retryable_write_error(err: &io::Error) -> bool {
