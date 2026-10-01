@@ -2576,6 +2576,12 @@ impl<'a> InputDevice<'a> {
             _lifetime: PhantomData,
         }
     }
+
+    /// Accepted for compatibility and ignored: devices are no longer registered by name, so
+    /// input devices cannot replace one another in the device manager's table.
+    pub fn id(self, _id: &str) -> Self {
+        self
+    }
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"input\""))]
