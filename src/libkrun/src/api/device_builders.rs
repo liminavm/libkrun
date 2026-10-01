@@ -1576,6 +1576,36 @@ impl<'vmm> AttachDevice<'vmm> for I2cBatteryDevice {
     }
 }
 
+/// limina: native virtio-snd device (device ID 25) driving host audio. The guest's stock
+/// virtio_snd driver binds it and exposes an ALSA card (see `devices::virtio::snd`). Works
+/// on macOS (in-VMM, no vhost-user).
+#[cfg(feature = "snd")]
+pub struct SndDevice {}
+
+#[cfg(feature = "snd")]
+impl SndDevice {
+    pub fn new() -> Self {
+        Self {}
+    }
+}
+
+#[cfg(feature = "snd")]
+impl sealed::Device for SndDevice {}
+
+#[cfg(feature = "snd")]
+impl<'vmm> AttachDevice<'vmm> for SndDevice {
+    fn attach(
+        self: Box<Self>,
+        ctx: &mut AttachContext<'_, 'vmm>,
+    ) -> Result<(), ConfigurationError> {
+        let snd = devices::virtio::Snd::new()
+            .map_err(|e| ConfigurationError::Internal(format!("snd: {e:?}").into()))?;
+        let inner = Arc::new(Mutex::new(snd));
+        ctx.subscribe_events(inner.clone())?;
+        ctx.register(inner)
+    }
+}
+
 /// A virtio entropy source (RNG) device.
 #[cfg(not(feature = "tee"))]
 pub struct RngDevice {
