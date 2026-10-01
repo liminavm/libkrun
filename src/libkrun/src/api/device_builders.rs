@@ -1544,6 +1544,38 @@ impl<'vmm> AttachDevice<'vmm> for BalloonDevice {
     }
 }
 
+/// limina: a virtio-i2c adapter carrying an emulated SBS smart battery that mirrors the host
+/// battery (see `devices::virtio::i2c`), answering register reads from the provider callback.
+/// Add it only when the host has a battery — battery-less hosts simply don't get the device.
+#[cfg(not(feature = "tee"))]
+pub struct I2cBatteryDevice {
+    provider: devices::virtio::BatteryProvider,
+}
+
+#[cfg(not(feature = "tee"))]
+impl I2cBatteryDevice {
+    pub fn new(provider: devices::virtio::BatteryProvider) -> Self {
+        Self { provider }
+    }
+}
+
+#[cfg(not(feature = "tee"))]
+impl sealed::Device for I2cBatteryDevice {}
+
+#[cfg(not(feature = "tee"))]
+impl<'vmm> AttachDevice<'vmm> for I2cBatteryDevice {
+    fn attach(
+        self: Box<Self>,
+        ctx: &mut AttachContext<'_, 'vmm>,
+    ) -> Result<(), ConfigurationError> {
+        let i2c = devices::virtio::I2c::new(self.provider)
+            .map_err(|e| ConfigurationError::Internal(format!("i2c: {e:?}").into()))?;
+        let inner = Arc::new(Mutex::new(i2c));
+        ctx.subscribe_events(inner.clone())?;
+        ctx.register(inner)
+    }
+}
+
 /// A virtio entropy source (RNG) device.
 #[cfg(not(feature = "tee"))]
 pub struct RngDevice {
