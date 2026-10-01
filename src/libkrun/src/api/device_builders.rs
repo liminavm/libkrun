@@ -2265,8 +2265,20 @@ impl DisplayInfoBuilder {
                 format!("EDID display name {display_name:?} is not 1 to 13 bytes long"),
             ));
         }
-        params.manufacturer = [mfr[0], mfr[1], mfr[2]];
-        params.display_name = display_name.to_string();
+        // The name descriptor is ASCII, ended by 0x0A and padded with spaces to 13 bytes.
+        let mut product_name = [b' '; 13];
+        product_name[..display_name.len()].copy_from_slice(display_name.as_bytes());
+        if let Some(end) = product_name.get_mut(display_name.len()) {
+            *end = 0x0A;
+        }
+        // Keep the rest of an identity already set; otherwise the historical product and serial.
+        params.identity = Some(devices::display::EdidIdentity {
+            manufacturer: [mfr[0], mfr[1], mfr[2]],
+            product_id: params.identity.map_or(1, |i| i.product_id),
+            serial: params.identity.map_or(1, |i| i.serial),
+            product_name,
+            serial_string: params.identity.and_then(|i| i.serial_string),
+        });
         Ok(self)
     }
 }
