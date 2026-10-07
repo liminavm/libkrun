@@ -123,6 +123,7 @@ impl<'a> TestWorker<'a> {
             tx_frame_buf: [0; MAX_BUFFER_SIZE],
             tx_frame_len: 0,
             tx_has_deferred_frame: false,
+            lost: None,
         };
         Self {
             worker,
