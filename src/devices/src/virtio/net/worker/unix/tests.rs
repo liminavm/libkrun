@@ -124,6 +124,7 @@ impl<'a> TestWorker<'a> {
             tx_frame_len: 0,
             tx_has_deferred_frame: false,
             lost: None,
+            dump_gate: Arc::default(),
         };
         Self {
             worker,
