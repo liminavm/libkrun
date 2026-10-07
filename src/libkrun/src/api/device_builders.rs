@@ -2242,6 +2242,12 @@ impl<'vmm> AttachDevice<'vmm> for NetDevice {
         self: Box<Self>,
         ctx: &mut AttachContext<'_, 'vmm>,
     ) -> Result<(), ConfigurationError> {
+        // The VMM leaves through `_exit`, which drops no backend: remove the socket files the
+        // datagram backends bound on the way out instead.
+        #[cfg(unix)]
+        ctx.push_exit_observer(Arc::new(Mutex::new(
+            devices::virtio::net::unlink_bound_sockets,
+        )));
         ctx.register(self.inner)
     }
 }
