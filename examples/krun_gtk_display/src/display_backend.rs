@@ -541,6 +541,7 @@ impl GtkDisplayBackend {
                     guest_driver_ready: None,
                     republish_surface: None,
                     scanout_held: None,
+                    frame_resource: None,
                 },
             },
         }
