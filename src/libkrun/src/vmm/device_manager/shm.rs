@@ -15,6 +15,14 @@ pub enum Error {
     Mapping(FromRangesError),
 }
 
+/// limina: a range of guest-physical space reserved in the SHM area without backing memory.
+#[cfg(feature = "gpu")]
+#[derive(Clone)]
+pub struct ShmWindow {
+    pub guest_addr: GuestAddress,
+    pub size: usize,
+}
+
 pub struct ShmManager {
     #[allow(unused)]
     next_guest_addr: u64,
@@ -22,6 +30,11 @@ pub struct ShmManager {
     page_size: usize,
     fs_regions: BTreeMap<usize, Arc<GuestRegionMmap>>,
     gpu_region: Option<Arc<GuestRegionMmap>>,
+    /// limina: the GPU extension's doorbell and arena windows. Not guest memory: the doorbell
+    /// window must trap, and arenas are mapped into theirs one by one, so they are reserved
+    /// guest-physical space with no backing mapping.
+    #[cfg(feature = "gpu")]
+    gpu_ext: Option<(ShmWindow, ShmWindow)>,
     #[cfg(feature = "vhost-user")]
     vhost_user_regions: BTreeMap<usize, Arc<GuestRegionMmap>>,
 }
@@ -33,6 +46,8 @@ impl ShmManager {
             page_size: info.page_size,
             fs_regions: BTreeMap::new(),
             gpu_region: None,
+            #[cfg(feature = "gpu")]
+            gpu_ext: None,
             #[cfg(feature = "vhost-user")]
             vhost_user_regions: BTreeMap::new(),
         }
@@ -79,6 +94,25 @@ impl ShmManager {
         Ok(Arc::new(region))
     }
 
+    /// limina: reserve guest-physical space after everything allocated so far, without mapping
+    /// any memory behind it.
+    #[cfg(feature = "gpu")]
+    fn reserve_window(&mut self, size: usize) -> Result<ShmWindow, Error> {
+        let size = size
+            .checked_next_multiple_of(self.page_size)
+            .ok_or(Error::OutOfSpace)?;
+        let next_guest_addr = self
+            .next_guest_addr
+            .checked_add(size as u64)
+            .ok_or(Error::OutOfSpace)?;
+        let window = ShmWindow {
+            guest_addr: GuestAddress(self.next_guest_addr),
+            size,
+        };
+        self.next_guest_addr = next_guest_addr;
+        Ok(window)
+    }
+
     #[cfg(feature = "gpu")]
     pub fn create_gpu_region(&mut self, size: usize) -> Result<(), Error> {
         if self.gpu_region.is_some() {
@@ -87,6 +121,25 @@ impl ShmManager {
             self.gpu_region = Some(self.create_region(size)?);
             Ok(())
         }
+    }
+
+    /// limina: the GPU extension's windows, placed after everything allocated so far (so a VM
+    /// without the extension keeps the layout it always had).
+    #[cfg(feature = "gpu")]
+    pub fn create_gpu_ext_regions(&mut self, doorbells: usize, arenas: usize) -> Result<(), Error> {
+        if self.gpu_ext.is_some() {
+            return Err(Error::DuplicatedGpuRegion);
+        }
+        let d = self.reserve_window(doorbells)?;
+        let a = self.reserve_window(arenas)?;
+        self.gpu_ext = Some((d, a));
+        Ok(())
+    }
+
+    /// The GPU extension's (doorbell, arena) windows, if allocated.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_ext_regions(&self) -> Option<&(ShmWindow, ShmWindow)> {
+        self.gpu_ext.as_ref()
     }
 
     #[cfg(not(feature = "tee"))]
