@@ -1758,6 +1758,7 @@ impl Worker {
                                 let _ = ext.fence(
                                     ctx_id,
                                     req.seqno,
+                                    req.completed_at,
                                     Box::new(move || handler.call(fence)),
                                 );
                                 // It fires even when refused, so the response may wait for it.
