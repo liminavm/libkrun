@@ -866,6 +866,27 @@ mod rx_tests {
         );
     }
 
+    /// The guest's RX ring fills with frames still waiting: the guest has to be asked to kick the
+    /// queue when it posts more buffers, or the waiting frame stays until the backend happens to
+    /// wake the worker again, which a backend that rings only when the worker parks never does.
+    #[test]
+    fn a_frame_left_waiting_for_buffers_has_the_guest_kick_for_more() {
+        let mem = memory();
+        let rx = GuestQueue::new(GuestAddress(0x1000), &mem, 16);
+        let tx = GuestQueue::new(GuestAddress(0x3000), &mem, 16);
+        let (mut worker, _interrupt) = worker(&mem, &rx, &tx, 2, 4);
+
+        worker.process_backend_socket_readable();
+
+        assert_eq!(rx.used.idx.get(), 2, "both buffers were filled");
+        assert!(worker.rx_has_deferred_frame, "a frame waits for more");
+        assert_eq!(
+            rx.used.event.get(),
+            2,
+            "avail_event asks for a kick at the guest's next buffer"
+        );
+    }
+
     /// The virtio-net header flags the guest found on the first RX buffer.
     fn delivered_hdr_flags(mem: &GuestMemoryMmap) -> u8 {
         mem.read_obj(GuestAddress(0x8000)).unwrap()
