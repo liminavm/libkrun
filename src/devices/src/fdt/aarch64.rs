@@ -102,6 +102,7 @@ pub fn create_fdt<T: DeviceInfoForFDT + Clone + Debug>(
     gic_device: &IrqChip,
     initrd: &Option<InitrdConfig>,
     vcpu_capacities: &[u32],
+    extra_bootargs: Option<&str>,
 ) -> Result<Vec<u8>> {
     // Alocate stuff necessary for the holding the blob.
     let mut fdt = FdtWriter::new()?;
@@ -124,7 +125,7 @@ pub fn create_fdt<T: DeviceInfoForFDT + Clone + Debug>(
     create_memory_node(&mut fdt, guest_mem, arch_memory_info)?;
     create_efi_vars_node(&mut fdt, guest_mem)?;
     create_acpi_tables_node(&mut fdt, guest_mem)?;
-    create_chosen_node(&mut fdt, cmdline, initrd, device_info)?;
+    create_chosen_node(&mut fdt, cmdline, initrd, device_info, extra_bootargs)?;
     create_gic_node(&mut fdt, gic_device)?;
     create_timer_node(&mut fdt)?;
     create_clock_node(&mut fdt)?;
@@ -300,9 +301,14 @@ fn create_chosen_node<T: DeviceInfoForFDT + Clone + Debug>(
     cmdline: &str,
     initrd: &Option<InitrdConfig>,
     dev_info: &[(DeviceType, T)],
+    extra_bootargs: Option<&str>,
 ) -> Result<()> {
     let chosen_node = fdt.begin_node("chosen")?;
     fdt.property_string("bootargs", cmdline)?;
+    // limina: for a firmware boot, where the kernel's command line is the loader's.
+    if let Some(args) = extra_bootargs {
+        fdt.property_string("libkrun,extra-bootargs", args)?;
+    }
 
     let mut rng_seed = [0u8; 64];
     SysRng
@@ -712,7 +718,7 @@ mod tests {
     fn build_chosen_dtb(cmdline: &str) -> Vec<u8> {
         let mut fdt = FdtWriter::new().expect("failed to create FdtWriter");
         let root = fdt.begin_node("").expect("failed to open root node");
-        create_chosen_node::<DummyDeviceInfo>(&mut fdt, cmdline, &None, &[])
+        create_chosen_node::<DummyDeviceInfo>(&mut fdt, cmdline, &None, &[], None)
             .expect("create_chosen_node failed");
         fdt.end_node(root).expect("failed to close root node");
         fdt.finish().expect("failed to finish FDT")
