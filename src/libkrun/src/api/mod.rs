@@ -52,6 +52,8 @@ pub use device_builders::RtcDevice;
 pub use device_builders::SndDevice;
 #[cfg(all(feature = "vhost-user", target_os = "linux"))]
 pub use device_builders::VhostUserDevice;
+#[cfg(not(feature = "tee"))]
+pub use device_builders::VirtioMemDevice;
 pub use device_builders::{AttachDevice, DeviceManager, MmioDeviceManager, TsiFlags, VsockDevice};
 pub use device_builders::{ConsoleBuilder, ConsoleDevice, TermSize};
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
