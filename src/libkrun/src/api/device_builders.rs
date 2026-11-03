@@ -1657,8 +1657,14 @@ impl<'vmm> AttachDevice<'vmm> for VirtioMemDevice {
         let (addr, size) = ctx
             .hotplug_ram()
             .ok_or_else(|| ConfigurationError::Internal("virtio-mem: no region was made".into()))?;
-        let mem = devices::virtio::Mem::new(addr, size, devices::virtio::HOTPLUG_BLOCK_SIZE)
-            .map_err(|e| ConfigurationError::Internal(format!("virtio-mem: {e:?}").into()))?;
+        let mem = devices::virtio::Mem::new(
+            addr,
+            size,
+            devices::virtio::HOTPLUG_BLOCK_SIZE,
+            #[cfg(target_os = "macos")]
+            ctx.vmm.released_ram.clone(),
+        )
+        .map_err(|e| ConfigurationError::Internal(format!("virtio-mem: {e:?}").into()))?;
         info!(
             "virtio-mem: {} MiB at {addr:#x} in blocks of {} MiB",
             size >> 20,
