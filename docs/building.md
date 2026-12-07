@@ -32,10 +32,15 @@ TSI version from an arbitrary kernel image.
 
 - `BLK=1`: Enables virtio-block support (`BlockDevice`).
 - `NET=1`: Enables virtio-net support (`NetDevice`).
-- `GPU=1`: Enables virtio-gpu support (`GpuDevice`). Requires virglrenderer development libraries.
+- `GPU=1` enables virtio-gpu with Rutabaga2D and CrossDomain.
+- `VIRGLRENDERER=1` enables virtio-gpu with virglrenderer. Requires virglrenderer development libraries.
 - `INPUT=1`: Enables virtio-input support (`InputDevice`).
 - `VHOST_USER=1`: Enables vhost-user device bridge support (`VhostUserDevice`).
 - `TIMESYNC=1`: Enables PTP time synchronization device support.
+
+Cargo uses `gpu` for the base device and `gpu-virglrenderer` for virglrenderer, which enables
+`gpu`. This tree builds the in-tree rutabaga, which has no gfxstream: gfxstream capsets return
+`FeatureDisabled`.
 
 ### Compiling
 

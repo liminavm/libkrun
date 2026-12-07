@@ -1,7 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(target_os = "linux")]
 use std::env;
+#[cfg(target_os = "linux")]
+use std::ffi::OsString;
 use std::io::IoSliceMut;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -27,15 +31,15 @@ use rutabaga_gfx::RUTABAGA_MEM_HANDLE_TYPE_SHM;
 use rutabaga_gfx::RutabagaResult;
 #[cfg(target_os = "macos")]
 use rutabaga_gfx::SurfaceDesc;
+use rutabaga_gfx::{
+    RUTABAGA_FLAG_PRESENT, RUTABAGA_MAP_CACHE_MASK, ResourceCreate3D, ResourceCreateBlob, Rutabaga,
+    RutabagaBuilder, RutabagaFence, RutabagaFenceHandler, RutabagaFromRawDescriptor, RutabagaIovec,
+    Transfer3D,
+};
 #[cfg(target_os = "linux")]
 use rutabaga_gfx::{
-    RUTABAGA_CHANNEL_TYPE_PW, RUTABAGA_CHANNEL_TYPE_X11, RUTABAGA_MAP_ACCESS_MASK,
-    RUTABAGA_MAP_ACCESS_READ, RUTABAGA_MAP_ACCESS_RW, RUTABAGA_MAP_ACCESS_WRITE,
-};
-use rutabaga_gfx::{
-    RUTABAGA_CHANNEL_TYPE_WAYLAND, RUTABAGA_FLAG_PRESENT, RUTABAGA_MAP_CACHE_MASK,
-    ResourceCreate3D, ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaChannel,
-    RutabagaFence, RutabagaFenceHandler, RutabagaIovec, Transfer3D,
+    RUTABAGA_MAP_ACCESS_MASK, RUTABAGA_MAP_ACCESS_READ, RUTABAGA_MAP_ACCESS_RW,
+    RUTABAGA_MAP_ACCESS_WRITE, RutabagaChannel,
 };
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
@@ -45,18 +49,172 @@ use super::journal::{GpuJournal, GpuJournalOp};
 use super::trace::GpuTraceStats;
 use super::{GpuError, Result};
 use crate::display::{DisplayInfo, DisplayInfoEdid, EdidParams};
+#[cfg(target_os = "linux")]
+use crate::virtio::CrossDomainChannel;
 use crate::virtio::fs::ExportTable;
 use crate::virtio::gpu::protocol::VIRTIO_GPU_FLAG_INFO_RING_IDX;
 use crate::virtio::{DumpGate, InterruptTransport, VirtioShmRegion};
 
+#[derive(Default)]
+pub struct GpuBackendConfig {
+    pub(crate) capset_mask: u64,
+    use_egl: bool,
+    use_gles: bool,
+    use_surfaceless: bool,
+    use_render_server: bool,
+    render_server_fd: Option<OwnedFd>,
+    /// limina: virglrenderer flags the capsets and the setters here cannot express.
+    virglrenderer_flags: u32,
+    #[cfg(target_os = "linux")]
+    paths: Vec<RutabagaChannel>,
+}
+
+impl GpuBackendConfig {
+    pub fn new(capset_mask: u64) -> Self {
+        Self {
+            capset_mask,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_use_egl(&mut self, enable: bool) {
+        self.use_egl = enable;
+    }
+
+    pub fn set_use_gles(&mut self, enable: bool) {
+        self.use_gles = enable;
+    }
+
+    pub fn set_use_surfaceless(&mut self, enable: bool) {
+        self.use_surfaceless = enable;
+    }
+
+    pub fn set_render_server(&mut self, enable: bool) {
+        self.use_render_server = enable;
+    }
+
+    pub fn set_render_server_fd(&mut self, fd: Option<OwnedFd>) {
+        self.render_server_fd = fd;
+    }
+
+    pub fn capset_mask(&self) -> u64 {
+        self.capset_mask
+    }
+
+    /// limina: further virglrenderer flags (thread sync, async fence callbacks, video, ...),
+    /// passed to the renderer as they are.
+    pub fn set_virglrenderer_flags(&mut self, flags: u32) {
+        self.virglrenderer_flags = flags;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_cross_domain_channel_path(
+        &mut self,
+        channel: CrossDomainChannel,
+        path: Option<PathBuf>,
+    ) -> Result<()> {
+        let path = path.filter(|path| !path.as_os_str().is_empty());
+        if path.is_some() && !self.cross_domain_enabled() {
+            return Err(GpuError::CrossDomainRequired);
+        }
+        self.set_rutabaga_path(channel as u32, path);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_cross_domain_channel_from_env(&mut self, channel: CrossDomainChannel) -> Result<()> {
+        if !self.cross_domain_enabled() {
+            return Err(GpuError::CrossDomainRequired);
+        }
+        let path = discover_cross_domain_channel_path(channel)
+            .ok_or(GpuError::CrossDomainPathUnavailable)?;
+        self.set_cross_domain_channel_path(channel, Some(path))
+    }
+
+    /// The in-tree rutabaga takes no render node: it opens the one virglrenderer finds.
+    #[cfg(target_os = "linux")]
+    pub fn set_drm_render_node(&mut self, path: Option<PathBuf>) -> Result<()> {
+        let path = path.filter(|path| !path.as_os_str().is_empty());
+        if path.is_some() && self.cross_domain_enabled() {
+            return Err(GpuError::DrmRenderNodeWithCrossDomain);
+        }
+        match path {
+            Some(_) => Err(GpuError::DrmRenderNodeUnsupported),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cross_domain_enabled(&self) -> bool {
+        self.capset_mask & (1 << rutabaga_gfx::RUTABAGA_CAPSET_CROSS_DOMAIN) != 0
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_rutabaga_path(&mut self, path_type: u32, path: Option<PathBuf>) {
+        self.paths.retain(|entry| entry.channel_type != path_type);
+        if let Some(path) = path {
+            self.paths.push(RutabagaChannel {
+                base_channel: path,
+                channel_type: path_type,
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rutabaga_paths(&self) -> Option<Vec<RutabagaChannel>> {
+        (!self.paths.is_empty()).then(|| self.paths.clone())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn discover_cross_domain_channel_path(channel: CrossDomainChannel) -> Option<PathBuf> {
+    let get_var = |variable: &str| env::var_os(variable).filter(|value| !value.is_empty());
+    let socket_name = |variable, fallback: &str| {
+        PathBuf::from(get_var(variable).unwrap_or_else(|| OsString::from(fallback)))
+    };
+    let (socket, runtime_variables): (PathBuf, &[&str]) = match channel {
+        CrossDomainChannel::Wayland => (
+            socket_name("WAYLAND_DISPLAY", "wayland-0"),
+            &["XDG_RUNTIME_DIR"],
+        ),
+        CrossDomainChannel::X11 => {
+            let display = get_var("DISPLAY")?;
+            let local = display.to_str()?.strip_prefix(':')?;
+            let (display, screen) = local.split_once('.').unwrap_or((local, "0"));
+            if !display.bytes().all(|byte| byte.is_ascii_digit())
+                || !screen.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            let display = display.parse::<u32>().ok()?;
+            screen.parse::<u32>().ok()?;
+            return Some(PathBuf::from(format!("/tmp/.X11-unix/X{display}")));
+        }
+        CrossDomainChannel::PipeWire => (
+            socket_name("PIPEWIRE_REMOTE", "pipewire-0"),
+            &["PIPEWIRE_RUNTIME_DIR", "XDG_RUNTIME_DIR", "USERPROFILE"],
+        ),
+        CrossDomainChannel::DbusSession | CrossDomainChannel::DbusSystem => return None,
+    };
+
+    if socket.is_absolute() {
+        Some(socket)
+    } else {
+        let runtime_dir = runtime_variables
+            .iter()
+            .find_map(|variable| get_var(variable))?;
+        Some(PathBuf::from(runtime_dir).join(socket))
+    }
+}
+
 /// Hand a scanout IOSurface back to the supervisor after it dropped ours from its bounded store.
-/// Only meaningful on macOS, where the surfaces exist at all.
-#[cfg(target_os = "macos")]
+/// Only meaningful on macOS with virglrenderer, where the surfaces exist at all.
+#[cfg(all(target_os = "macos", feature = "gpu-virglrenderer"))]
 fn republish_surface(id: u32) -> std::result::Result<(), rutabaga_gfx::RutabagaError> {
     rutabaga_gfx::republish_iosurface(id)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", feature = "gpu-virglrenderer")))]
 fn republish_surface(_id: u32) -> std::result::Result<(), rutabaga_gfx::RutabagaError> {
     Err(rutabaga_gfx::RutabagaError::Unsupported)
 }
@@ -1034,83 +1192,41 @@ impl VirtioGpu {
         })
     }
 
-    /// The rutabaga capsets our renderer actually backs for this `virgl_flags` set.
-    ///
-    /// Upstream passes `capset_mask = 0` to `RutabagaBuilder`, which registers ALL nine
-    /// capsets regardless of the renderer config; the guest then enumerates and probes
-    /// capsets we can't serve (e.g. a virgl GL context under `NO_VIRGL`, rejected with a
-    /// harmless-but-noisy EINVAL). Advertise only what these flags support: venus, plus
-    /// virgl/virgl2 when GL is enabled. The device's `num_capsets` config field is the
-    /// pop-count of this mask, so the guest enumerates exactly the real set.
-    pub(crate) fn capset_mask_from_virgl_flags(virgl_flags: u32) -> u64 {
-        // Mirror of the `VirglRendererFlags` bit layout in rutabaga_utils.rs.
-        const VIRGLRENDERER_VENUS: u32 = 1 << 6;
-        const VIRGLRENDERER_NO_VIRGL: u32 = 1 << 7;
-
-        let mut mask = 0u64;
-        if virgl_flags & VIRGLRENDERER_VENUS != 0 {
-            mask |= 1u64 << rutabaga_gfx::RUTABAGA_CAPSET_VENUS;
-        }
-        if virgl_flags & VIRGLRENDERER_NO_VIRGL == 0 {
-            mask |= 1u64 << rutabaga_gfx::RUTABAGA_CAPSET_VIRGL;
-            mask |= 1u64 << rutabaga_gfx::RUTABAGA_CAPSET_VIRGL2;
-        }
-        mask
-    }
-
     pub fn create_rutabaga(
-        virgl_flags: u32,
+        config: GpuBackendConfig,
         export_table: Option<ExportTable>,
         pipeline_cache_key: Option<rutabaga_gfx::PipelineCacheKey>,
         fence: RutabagaFenceHandler,
     ) -> Option<Rutabaga> {
-        let xdg_runtime_dir = match env::var("XDG_RUNTIME_DIR") {
-            Ok(dir) => dir,
-            Err(_) => "/run/user/1000".to_string(),
-        };
-        let wayland_display = match env::var("WAYLAND_DISPLAY") {
-            Ok(display) => display,
-            Err(_) => "wayland-0".to_string(),
-        };
-        let path = PathBuf::from(format!("{xdg_runtime_dir}/{wayland_display}"));
-
-        #[allow(unused_mut)]
-        let mut rutabaga_channels: Vec<RutabagaChannel> = vec![RutabagaChannel {
-            base_channel: path,
-            channel_type: RUTABAGA_CHANNEL_TYPE_WAYLAND,
-        }];
+        let venus = config.capset_mask & (1 << rutabaga_gfx::RUTABAGA_CAPSET_VENUS) != 0;
+        let use_render_server =
+            config.use_render_server || venus || config.render_server_fd.is_some();
+        // A nonempty mask selects the renderer and its virgl/venus/drm flags. Select 2D by
+        // default so an empty mask advertises zero capsets. A setter given `false` would
+        // clear a bit the extra flags set, so the options only ever add theirs.
+        let mut builder = RutabagaBuilder::new(
+            rutabaga_gfx::RutabagaComponentType::Rutabaga2D,
+            config.virglrenderer_flags,
+            config.capset_mask,
+        );
+        if config.use_egl {
+            builder = builder.set_use_egl(true);
+        }
+        if config.use_gles {
+            builder = builder.set_use_gles(true);
+        }
+        if config.use_surfaceless {
+            builder = builder.set_use_surfaceless(true);
+        }
+        if use_render_server {
+            builder = builder.set_use_render_server(true);
+        }
 
         #[cfg(target_os = "linux")]
-        if let Ok(x_display) = env::var("DISPLAY")
-            && let Some(x_display) = x_display.strip_prefix(":")
-        {
-            let x_path = PathBuf::from(format!("/tmp/.X11-unix/X{x_display}"));
-            rutabaga_channels.push(RutabagaChannel {
-                base_channel: x_path,
-                channel_type: RUTABAGA_CHANNEL_TYPE_X11,
-            });
-        }
-        #[cfg(target_os = "linux")]
-        if let Ok(pw_sock_dir) = env::var("PIPEWIRE_RUNTIME_DIR")
-            .or_else(|_| env::var("XDG_RUNTIME_DIR"))
-            .or_else(|_| env::var("USERPROFILE"))
-        {
-            let name = env::var("PIPEWIRE_REMOTE").unwrap_or_else(|_| "pipewire-0".to_string());
-            let mut pw_path = PathBuf::from(pw_sock_dir);
-            pw_path.push(name);
-            rutabaga_channels.push(RutabagaChannel {
-                base_channel: pw_path,
-                channel_type: RUTABAGA_CHANNEL_TYPE_PW,
-            });
-        }
-        let rutabaga_channels_opt = Some(rutabaga_channels);
+        let builder = builder
+            .set_use_external_blob(true)
+            .set_rutabaga_channels(config.rutabaga_paths());
 
-        let builder = RutabagaBuilder::new(
-            rutabaga_gfx::RutabagaComponentType::VirglRenderer,
-            virgl_flags,
-            Self::capset_mask_from_virgl_flags(virgl_flags),
-        )
-        .set_rutabaga_channels(rutabaga_channels_opt);
         let builder = if let Some(export_table) = export_table {
             builder.set_export_table(export_table)
         } else {
@@ -1121,11 +1237,18 @@ impl VirtioGpu {
         } else {
             builder
         };
+        // SAFETY: the descriptor is ours, taken out of the OwnedFd.
+        let server = config.render_server_fd.map(|fd| unsafe {
+            rutabaga_gfx::RutabagaDescriptor::from_raw_descriptor(fd.into_raw_fd())
+        });
 
-        match builder.clone().build(fence.clone(), None) {
+        match builder.build(fence, server) {
             Ok(r) => Some(r),
             Err(e) => {
-                warn!("create_rutabaga(virgl_flags={virgl_flags:#x}) build failed: {e:?}");
+                warn!(
+                    "create_rutabaga(capsets={:#x}) build failed: {e:?}",
+                    config.capset_mask
+                );
                 None
             }
         }
@@ -1134,7 +1257,7 @@ impl VirtioGpu {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         active: Arc<Mutex<Option<GpuActivation>>>,
-        virgl_flags: u32,
+        config: GpuBackendConfig,
         software_2d: bool,
         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
         export_table: Option<ExportTable>,
@@ -1182,7 +1305,7 @@ impl VirtioGpu {
             None
         } else {
             match Self::create_rutabaga(
-                virgl_flags,
+                config,
                 export_table.clone(),
                 pipeline_cache_key,
                 fence_handler.clone(),
