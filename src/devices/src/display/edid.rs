@@ -46,33 +46,18 @@ const FEATURE_CONTINUOUS_FREQ: u8 = 1 << 0;
 const VIDEO_INPUT_DIGITAL_8BPC_DP: u8 = 0x80 | (0b010 << 4) | 0x05;
 /// Byte 126: number of extension blocks following the base block.
 const EXTENSION_COUNT_OFFSET: usize = 126;
-/// EDID extension tag for a DisplayID structure (`DISPLAYID_EXT`).
 const DISPLAYID_EXT_TAG: u8 = 0x70;
-/// DisplayID structure version 2.0.
-const DISPLAYID_REV_2_0: u8 = 0x20;
-/// Primary use case "desktop productivity" — what a VM window is.
-const DISPLAYID_PRIMARY_USE: u8 = 4;
-/// `DATA_BLOCK_2_TYPE_7_DETAILED_TIMING`: the timing block whose pixel clock is 24-bit and in
-/// **kHz**, so it can express modes the base block's 16-bit/10 kHz field cannot.
-const DISPLAYID_BLOCK_TYPE_7: u8 = 0x22;
-/// `struct displayid_header` — rev, payload bytes, primary use, extension count.
-const DISPLAYID_HEADER_LEN: usize = 4;
-/// `struct displayid_block` — tag, rev, payload bytes.
+const DISPLAYID_VERSION_1_3: u8 = 0x13;
+const DISPLAYID_TYPE_I_TIMING: u8 = 0x03;
+const DISPLAYID_SECTION_HEADER_LEN: usize = 4;
 const DISPLAYID_BLOCK_HEADER_LEN: usize = 3;
-/// `struct displayid_detailed_timings_1`, fixed size; the kernel rejects a block whose length
-/// is not a multiple of it (`add_displayid_detailed_1_modes`).
 const DISPLAYID_TIMING_LEN: usize = 20;
-/// The DisplayID structure starts at extension byte 1 and must end before the EDID extension
-/// checksum at byte 127 ("EDID extensions block checksum isn't for us" — `drm_displayid.c`),
-/// with its own checksum byte in between.
-const DISPLAYID_MAX_PAYLOAD: usize = EDID_DATA_LENGTH - 1 - DISPLAYID_HEADER_LEN - 1 - 1;
-/// How many timings therefore fit in one extension block.
+/// The section and its checksum sit between the extension tag and the extension checksum.
 const DISPLAYID_MAX_TIMINGS: usize =
-    (DISPLAYID_MAX_PAYLOAD - DISPLAYID_BLOCK_HEADER_LEN) / DISPLAYID_TIMING_LEN;
-/// Type VII timing flags bit 7: this timing is the display's preferred mode.
+    (EDID_DATA_LENGTH - 1 - DISPLAYID_SECTION_HEADER_LEN - DISPLAYID_BLOCK_HEADER_LEN - 1 - 1)
+        / DISPLAYID_TIMING_LEN;
 const DISPLAYID_TIMING_PREFERRED: u8 = 0x80;
-/// The highest pixel clock a base detailed timing can express: a 16-bit field in 10 kHz steps.
-const BASE_DTD_MAX_CLOCK_KHZ: u32 = 655_350;
+const DISPLAYID_ASPECT_UNDEFINED: u8 = 0x08;
 
 const DEFAULT_HORIZONTAL_BLANKING: u16 = 560;
 const DEFAULT_VERTICAL_BLANKING: u16 = 50;
@@ -137,18 +122,15 @@ impl EdidInfo {
     }
 
     pub fn bytes(self) -> Box<[u8]> {
-        // Modes the base block has to misreport get an honest copy in a DisplayID extension.
-        // Deciding this first: whether one exists sets the extension count *inside* the base
-        // block, which the base checksum then has to cover.
-        let extended = self.overflowing_timings();
+        // A base-block detailed timing holds a 16-bit clock and 12-bit sizes. A
+        // larger mode goes in a DisplayID extension, whose Type I timing holds
+        // a 24-bit clock and 16-bit sizes, all stored minus one.
+        let extended = self.displayid_timings();
+        let extensions = usize::from(!extended.is_empty());
 
-        let length = if extended.is_empty() {
-            EDID_DATA_LENGTH
-        } else {
-            EDID_DATA_LENGTH * 2
-        };
-        let mut edid_box: Box<[u8]> = vec![0; length].into_boxed_slice();
-        let edid = &mut edid_box[..EDID_DATA_LENGTH];
+        let mut edid_box: Box<[u8]> =
+            vec![0; (1 + extensions) * EDID_DATA_LENGTH].into_boxed_slice();
+        let (edid, extension) = edid_box.split_at_mut(EDID_DATA_LENGTH);
 
         populate_header(edid, self.params.identity.as_ref());
         populate_edid_version(edid);
@@ -156,31 +138,27 @@ impl EdidInfo {
         populate_features(edid, &self.params);
         populate_standard_timings(edid, &self);
         populate_descriptors(edid, &self);
-        if !extended.is_empty() {
-            edid[EXTENSION_COUNT_OFFSET] = 1;
-        }
 
+        edid[EXTENSION_COUNT_OFFSET] = extensions as u8;
         calculate_checksum(edid);
 
-        if !extended.is_empty() {
-            populate_displayid_extension(&mut edid_box[EDID_DATA_LENGTH..], &self, &extended);
+        if extensions == 1 {
+            populate_displayid(extension, &self, &extended);
+            calculate_checksum(extension);
         }
 
         edid_box
     }
 
-    /// The advertised timings whose pixel clock does not fit a base detailed timing, in the
-    /// order they should appear in the extension. The current mode comes first and is marked
-    /// preferred: the base block is *forced* to carry it (that is the only way `GET_EDID` and
-    /// `GET_DISPLAY_INFO` agree on the rect, without which `virtio_gpu_conn_mode_valid` prunes
-    /// the preferred mode outright), so its clamped refresh is a lie we are obliged to tell.
-    /// The DisplayID copy is the truth, and having the same active size it survives the same
-    /// pruning check; `drm_mode_sort` orders equal-priority modes by descending clock, so the
-    /// honest higher rate lands ahead of the clamped one.
-    fn overflowing_timings(&self) -> Vec<ExtendedTiming> {
+    /// The advertised modes a base detailed timing cannot hold, preferred first. The base
+    /// block still carries the preferred mode, clamped or scaled down, for a guest that does
+    /// not read DisplayID; Linux sorts the DisplayID copy first when the sizes match, and
+    /// virtio-gpu drops a preferred mode of another size.
+    fn displayid_timings(&self) -> Vec<ExtendedTiming> {
         let mut out = Vec::new();
         let mut consider = |width, height, refresh_hz, preferred| {
-            if self.pixel_clock_khz(width, height, refresh_hz) > BASE_DTD_MAX_CLOCK_KHZ {
+            let clock = self.clock(width, height, refresh_hz);
+            if !fits_base_block(width, height, clock) && fits_displayid(width, height, clock) {
                 out.push(ExtendedTiming {
                     width,
                     height,
@@ -205,16 +183,35 @@ impl EdidInfo {
         out
     }
 
-    /// Pixel clock a mode needs at our blanking, in kHz.
-    fn pixel_clock_khz(&self, width: u32, height: u32, refresh_hz: u32) -> u32 {
-        let htotal = width + u32::from(self.horizontal_blanking);
-        let vtotal = height + u32::from(self.vertical_blanking);
-        if let Some(mhz) = self.exact_millihertz(width, height, refresh_hz) {
-            let khz =
-                (u64::from(mhz) * u64::from(htotal) * u64::from(vtotal) + 500_000) / 1_000_000;
-            return khz.min(u64::from(u32::MAX)) as u32;
+    /// The pixel clock in 10 kHz steps.
+    ///
+    /// The formula for getting refresh rate out of this value is:
+    ///   refresh_rate = clk * 10000 / (htotal * vtotal)
+    /// Solving for clk:
+    ///   clk = (refresh_rate * htotal * vtotal) / 10000
+    ///
+    /// Pseudocode of kernel logic for vrefresh:
+    ///    vtotal := mode->vtotal;
+    ///    calc_val := (clock * 1000) / htotal
+    ///    refresh := (calc_val + vtotal / 2) / vtotal
+    ///    if flags & INTERLACE: refresh *= 2
+    ///    if flags & DBLSCAN: refresh /= 2
+    ///    if vscan > 1: refresh /= vscan
+    fn clock(&self, width: u32, height: u32, refresh_rate: u32) -> u64 {
+        let htotal = u64::from(width) + u64::from(self.horizontal_blanking);
+        let vtotal = u64::from(height) + u64::from(self.vertical_blanking);
+        let pixels = htotal.saturating_mul(vtotal);
+        match self.exact_millihertz(width, height, refresh_rate) {
+            // To the field's own 10 kHz step: what the guest's vblank timer runs off.
+            Some(mhz) => {
+                u64::from(mhz)
+                    .saturating_mul(pixels)
+                    .saturating_add(5_000_000)
+                    / 10_000_000
+            }
+            // Historical: in 100 kHz steps, which put a 60 Hz 2560x1440 mode at 59.995 Hz.
+            None => (u64::from(refresh_rate).saturating_mul(pixels) / 10000 + 5) / 10 * 10,
         }
-        refresh_hz.saturating_mul(htotal).saturating_mul(vtotal) / 1000
     }
 
     /// The exact rate to time this mode at, when it is the preferred mode and one was given.
@@ -223,6 +220,16 @@ impl EdidInfo {
             .refresh_millihertz
             .filter(|_| (width, height, refresh_hz) == (self.width, self.height, self.refresh_rate))
     }
+}
+
+fn fits_base_block(width: u32, height: u32, clock: u64) -> bool {
+    width < 4096 && height < 4096 && clock <= u64::from(u16::MAX)
+}
+
+fn fits_displayid(width: u32, height: u32, clock: u64) -> bool {
+    (1..=1 << 24).contains(&clock)
+        && (1..=1 << 16).contains(&width)
+        && (1..=1 << 16).contains(&height)
 }
 
 /// Fill the four 18-byte descriptor blocks, in priority order:
@@ -243,10 +250,13 @@ fn populate_descriptors(edid: &mut [u8], info: &EdidInfo) {
     let identity = info.params.identity.as_ref();
     let mut blocks: Vec<[u8; DESCRIPTOR_LEN]> = Vec::with_capacity(DESCRIPTOR_COUNT);
 
+    // EDID 1.4 requires a timing in the first descriptor, so a mode too large for one is
+    // divided by the smallest whole factor that fits.
+    let factor = info.width.max(info.height) / 4096 + 1;
     blocks.push(detailed_timing_descriptor(
         info,
-        info.width,
-        info.height,
+        (info.width / factor).max(1),
+        (info.height / factor).max(1),
         info.refresh_rate,
     ));
     blocks.push(string_descriptor(
@@ -256,7 +266,12 @@ fn populate_descriptors(edid: &mut [u8], info: &EdidInfo) {
     if let Some(range) = info.params.range.as_ref() {
         blocks.push(range_limits_descriptor(range));
     }
-    if let Some(alt) = info.params.alt_mode.as_ref() {
+    if let Some(alt) = info
+        .params
+        .alt_mode
+        .as_ref()
+        .filter(|alt| alt.width < 4096 && alt.height < 4096)
+    {
         blocks.push(detailed_timing_descriptor(
             info,
             alt.width,
@@ -296,7 +311,7 @@ fn populate_descriptors(edid: &mut [u8], info: &EdidInfo) {
     }
 }
 
-/// A timing bound for the DisplayID extension block.
+/// A mode bound for the DisplayID extension block.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct ExtendedTiming {
     width: u32,
@@ -305,87 +320,53 @@ struct ExtendedTiming {
     preferred: bool,
 }
 
-/// Write a 128-byte DisplayID 2.0 extension block holding one type VII detailed-timing block.
-///
-/// Layout, per `drm_displayid.c` (which is the parser we must satisfy — the spec allows more
-/// than the kernel reads):
-///
-/// ```text
-///   [0]      0x70                     EDID extension tag
-///   [1..5]   struct displayid_header  rev, payload bytes, primary use, extension count
-///   [5..]    struct displayid_block   tag 0x22, rev, payload bytes
-///            20 bytes per timing
-///   [..]     DisplayID checksum       over the header, the blocks and itself
-///   [127]    EDID extension checksum  "isn't for us" per the kernel, but written anyway
-/// ```
-fn populate_displayid_extension(ext: &mut [u8], info: &EdidInfo, timings: &[ExtendedTiming]) {
-    debug_assert_eq!(ext.len(), EDID_DATA_LENGTH);
-    debug_assert!(timings.len() <= DISPLAYID_MAX_TIMINGS);
+/// A DisplayID 1.3 extension block with one Type I detailed timing per mode.
+fn populate_displayid(extension: &mut [u8], info: &EdidInfo, timings: &[ExtendedTiming]) {
+    let timings_length = timings.len() * DISPLAYID_TIMING_LEN;
+    let block_length = DISPLAYID_BLOCK_HEADER_LEN + timings_length;
 
-    let payload = DISPLAYID_BLOCK_HEADER_LEN + timings.len() * DISPLAYID_TIMING_LEN;
+    extension[0] = DISPLAYID_EXT_TAG;
+    let section = &mut extension[1..];
+    section[0] = DISPLAYID_VERSION_1_3;
+    section[1] = block_length as u8;
+    section[2] = 0x00; // no product type
+    section[3] = 0; // no further sections
 
-    ext[0] = DISPLAYID_EXT_TAG;
-    ext[1] = DISPLAYID_REV_2_0;
-    ext[2] = payload as u8;
-    ext[3] = DISPLAYID_PRIMARY_USE;
-    // Extension count: DisplayID sections beyond this one, of which there are none.
-    ext[4] = 0;
-
-    let block = 1 + DISPLAYID_HEADER_LEN;
-    ext[block] = DISPLAYID_BLOCK_TYPE_7;
-    // Block revision 0; bits 4-3 hold the payload-bytes-per-timing selector, and 0 means the
-    // 20-byte `displayid_detailed_timings_1` the kernel expects.
-    ext[block + 1] = 0;
-    ext[block + 2] = (timings.len() * DISPLAYID_TIMING_LEN) as u8;
-
-    for (index, timing) in timings.iter().enumerate() {
-        let at = block + DISPLAYID_BLOCK_HEADER_LEN + index * DISPLAYID_TIMING_LEN;
-        write_displayid_timing(&mut ext[at..at + DISPLAYID_TIMING_LEN], info, timing);
+    let block = &mut section[DISPLAYID_SECTION_HEADER_LEN..][..block_length];
+    block[0] = DISPLAYID_TYPE_I_TIMING;
+    block[1] = 0x00;
+    block[2] = timings_length as u8;
+    for (timing, out) in timings.iter().zip(
+        block[DISPLAYID_BLOCK_HEADER_LEN..]
+            .as_chunks_mut::<DISPLAYID_TIMING_LEN>()
+            .0,
+    ) {
+        let clock = info.clock(timing.width, timing.height, timing.refresh_hz) as u32 - 1;
+        out[0..3].copy_from_slice(&clock.to_le_bytes()[..3]);
+        out[3] = DISPLAYID_ASPECT_UNDEFINED
+            | if timing.preferred {
+                DISPLAYID_TIMING_PREFERRED
+            } else {
+                0
+            };
+        let fields = [
+            timing.width,
+            u32::from(info.horizontal_blanking),
+            u32::from(info.horizontal_front),
+            u32::from(info.horizontal_sync),
+            timing.height,
+            u32::from(info.vertical_blanking),
+            u32::from(info.vertical_front),
+            u32::from(info.vertical_sync),
+        ];
+        for (i, field) in fields.into_iter().enumerate() {
+            out[4 + 2 * i..6 + 2 * i].copy_from_slice(&((field - 1) as u16).to_le_bytes());
+        }
     }
 
-    // The DisplayID checksum covers the header, every block, and itself — it is *not* the EDID
-    // extension checksum, and the kernel rejects the whole structure if it does not sum to zero.
-    let end = 1 + DISPLAYID_HEADER_LEN + payload;
-    let sum = ext[1..end]
-        .iter()
-        .fold(0u8, |acc, byte| acc.wrapping_add(*byte));
-    ext[end] = sum.wrapping_neg();
-
-    calculate_checksum(ext);
-}
-
-/// One `struct displayid_detailed_timings_1`. **Every field is stored as `value - 1`** and the
-/// kernel adds it back (`drm_mode_displayid_detailed`); the sync fields additionally carry the
-/// polarity in bit 15, left zero here to match the negative polarity the base timing implies.
-fn write_displayid_timing(out: &mut [u8], info: &EdidInfo, timing: &ExtendedTiming) {
-    debug_assert_eq!(out.len(), DISPLAYID_TIMING_LEN);
-
-    // 24-bit, in kHz — the whole reason this block exists.
-    let clock = info
-        .pixel_clock_khz(timing.width, timing.height, timing.refresh_hz)
-        .clamp(1, 0x00FF_FFFF)
-        - 1;
-    out[0] = (clock & 0xFF) as u8;
-    out[1] = ((clock >> 8) & 0xFF) as u8;
-    out[2] = ((clock >> 16) & 0xFF) as u8;
-    out[3] = if timing.preferred {
-        DISPLAYID_TIMING_PREFERRED
-    } else {
-        0
-    };
-
-    let mut put = |at: usize, value: u32| {
-        let encoded = (value.max(1) - 1) as u16;
-        out[at..at + 2].copy_from_slice(&encoded.to_le_bytes());
-    };
-    put(4, timing.width);
-    put(6, u32::from(info.horizontal_blanking));
-    put(8, u32::from(info.horizontal_front));
-    put(10, u32::from(info.horizontal_sync));
-    put(12, timing.height);
-    put(14, u32::from(info.vertical_blanking));
-    put(16, u32::from(info.vertical_front));
-    put(18, u32::from(info.vertical_sync));
+    let end = DISPLAYID_SECTION_HEADER_LEN + block_length;
+    let sum = section[..end].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    section[end] = sum.wrapping_neg();
 }
 
 /// The historical product name. Padded to 13 bytes with the `0x0A` terminator the spec asks for.
@@ -490,55 +471,11 @@ fn populate_detailed_timing(
     let vertical_blanking_lsb: u8 = (info.vertical_blanking & 0xFF) as u8;
     let vertical_blanking_msb: u8 = ((info.vertical_blanking >> 8) & 0x0F) as u8;
 
-    // The pixel clock is what controls the refresh timing information.
-    //
-    // The formula for getting refresh rate out of this value is:
-    //   refresh_rate = clk * 10000 / (htotal * vtotal)
-    // Solving for clk:
-    //   clk = (refresh_rate * htotal * votal) / 10000
-    //
-    // where:
-    //   clk - The setting here
-    //   vtotal - Total lines
-    //   htotal - Total pixels per line
-    //
-    // Value here is pixel clock + 10,000, in 10khz steps.
-    //
-    // Pseudocode of kernel logic for vrefresh:
-    //    vtotal := mode->vtotal;
-    //    calc_val := (clock * 1000) / htotal
-    //    refresh := (calc_val + vtotal / 2) / vtotal
-    //    if flags & INTERLACE: refresh *= 2
-    //    if flags & DBLSCAN: refresh /= 2
-    //    if vscan > 1: refresh /= vscan
-    //
-    let htotal = width + (info.horizontal_blanking as u32);
-    let vtotal = height + (info.vertical_blanking as u32);
-    // Compute in u32: the field is 16 bits in 10 kHz steps, so it tops out at 655.35 MHz, and a
-    // high-resolution mode at a high refresh rate exceeds that (3024x1964 @ 120 Hz needs
-    // ~866 MHz with these blanking values). Truncating to u16 *wraps*, which silently encodes a
-    // completely different refresh rate — 3024x1964 @ 120 Hz decoded back as 30 Hz. Saturate
-    // instead: the size still comes through exactly (that is what drives the scanout) and the
-    // refresh is understated rather than fabricated. The honest timing is emitted alongside,
-    // in a DisplayID type VII block (`overflowing_timings`), whose pixel clock is 24-bit and in
-    // kHz. A *CTA-861* extension would not help: its detailed timings are the same 18-byte
-    // descriptor with the same 16-bit field. See `docs/design/stable-edid-hotplug.md`.
-    let rounded = match info.exact_millihertz(width, height, refresh_rate) {
-        // To the field's own 10 kHz step: what the guest's vblank timer runs off.
-        Some(mhz) => {
-            let clock =
-                (u64::from(mhz) * u64::from(htotal) * u64::from(vtotal) + 5_000_000) / 10_000_000;
-            clock.min(u64::from(u32::MAX)) as u32
-        }
-        // Historical: in 100 kHz steps, which put a 60 Hz 2560x1440 mode at 59.995 Hz.
-        None => {
-            let raw_clock = u64::from(refresh_rate) * u64::from(htotal) * u64::from(vtotal) / 10000;
-            ((raw_clock + 5) / 10 * 10).min(u64::from(u32::MAX)) as u32
-        }
-    };
-    if rounded > u32::from(u16::MAX) {
-        // Expected for large high-refresh modes, and not a loss: the DisplayID block carries the
-        // honest timing, and that is what the guest runs.
+    // The pixel clock is what controls the refresh timing information. A mode above the
+    // field's 655.35 MHz is clamped, not wrapped: the size still comes through and the
+    // refresh is understated; the DisplayID block carries the honest timing.
+    let rounded = info.clock(width, height, refresh_rate);
+    if rounded > u64::from(u16::MAX) {
         info!(
             "edid: {width}x{height}@{refresh_rate} needs a {} MHz pixel clock, above the \
              655.35 MHz a detailed timing can express; the detailed timing understates the \
@@ -546,7 +483,7 @@ fn populate_detailed_timing(
             rounded / 100
         );
     }
-    let clock = rounded.min(u32::from(u16::MAX)) as u16;
+    let clock = rounded.min(u64::from(u16::MAX)) as u16;
     edid_block[0..2].copy_from_slice(&clock.to_le_bytes());
 
     let width_lsb: u8 = (width & 0xFF) as u8;
@@ -831,8 +768,8 @@ mod tests {
 
     /// Parse the DisplayID extension exactly as `drm_displayid.c` does: validate the structure
     /// checksum over `sizeof(header) + bytes + 1` starting at extension byte 1, walk the blocks
-    /// from byte 5, and decode each type VII timing with `drm_mode_displayid_detailed`'s
-    /// arithmetic. Returns (width, height, refresh Hz, preferred) per timing.
+    /// from byte 5, and decode each Type I timing with `drm_mode_displayid_detailed`'s
+    /// arithmetic (a 10 kHz clock). Returns (width, height, refresh Hz, preferred) per timing.
     ///
     /// Deliberately an independent reimplementation rather than a call back into the generator —
     /// a decoder that shares the encoder's mistakes proves nothing.
@@ -844,7 +781,7 @@ mod tests {
 
         // "EDID extensions block checksum isn't for us": the structure spans [1, 127).
         let bytes = ext[2] as usize;
-        let dispid_length = DISPLAYID_HEADER_LEN + bytes + 1;
+        let dispid_length = DISPLAYID_SECTION_HEADER_LEN + bytes + 1;
         assert!(
             dispid_length < 127,
             "DisplayID structure overruns the block"
@@ -855,13 +792,13 @@ mod tests {
         assert_eq!(csum, 0, "DisplayID checksum invalid");
 
         let mut out = Vec::new();
-        let mut idx = 1 + DISPLAYID_HEADER_LEN;
-        let end = 1 + DISPLAYID_HEADER_LEN + bytes;
+        let mut idx = 1 + DISPLAYID_SECTION_HEADER_LEN;
+        let end = 1 + DISPLAYID_SECTION_HEADER_LEN + bytes;
         while idx + DISPLAYID_BLOCK_HEADER_LEN <= end {
             let tag = ext[idx];
             let num_bytes = ext[idx + 2] as usize;
             assert!(idx + DISPLAYID_BLOCK_HEADER_LEN + num_bytes <= end);
-            if tag == DISPLAYID_BLOCK_TYPE_7 {
+            if tag == DISPLAYID_TYPE_I_TIMING {
                 assert_eq!(
                     num_bytes % 20,
                     0,
@@ -869,14 +806,14 @@ mod tests {
                 );
                 for t in 0..num_bytes / 20 {
                     let b = &ext[idx + DISPLAYID_BLOCK_HEADER_LEN + t * 20..];
-                    let clock_khz = (b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16) + 1;
+                    let clock = (b[0] as u64 | (b[1] as u64) << 8 | (b[2] as u64) << 16) + 1;
                     let field = |at: usize| (b[at] as u32 | (b[at + 1] as u32) << 8) + 1;
                     let hactive = field(4);
                     let hblank = field(6);
                     let vactive = field(12);
                     let vblank = field(14);
-                    let pixels = (hactive + hblank) * (vactive + vblank);
-                    let refresh = (clock_khz * 1000 + pixels / 2) / pixels;
+                    let pixels = u64::from((hactive + hblank) * (vactive + vblank));
+                    let refresh = ((clock * 10000 + pixels / 2) / pixels) as u32;
                     out.push((hactive, vactive, refresh, b[3] & 0x80 != 0));
                 }
             }
@@ -1178,6 +1115,56 @@ mod tests {
 
         let block = descriptor(&edid, 0);
         assert_eq!(u16::from_le_bytes([block[0], block[1]]), u16::MAX);
+        assert_eq!(decode_displayid(&edid), vec![(7680, 4320, 120, true)]);
+    }
+
+    /// The DisplayID copy of an over-ceiling preferred mode keeps the host panel's exact rate,
+    /// at the same 10 kHz step as a detailed timing.
+    #[test]
+    fn an_over_ceiling_mode_keeps_its_exact_rate_in_displayid() {
+        let params = EdidParams {
+            identity: Some(identity()),
+            refresh_rate: 120,
+            refresh_millihertz: Some(119_880),
+            ..EdidParams::default()
+        };
+        let edid = build(3024, 1964, &params);
+        let ext = &edid[128..];
+        let timing = &ext[8..28];
+        let clock =
+            (u64::from(timing[0]) | u64::from(timing[1]) << 8 | u64::from(timing[2]) << 16) + 1;
+        let pixels = u64::from(
+            (3024 + DEFAULT_HORIZONTAL_BLANKING as u32) * (1964 + DEFAULT_VERTICAL_BLANKING as u32),
+        );
+        let millihertz = clock * 10_000_000 / pixels;
+        assert!(
+            millihertz.abs_diff(119_880) <= 2,
+            "the DisplayID mode runs at {millihertz} mHz, not 119880"
+        );
+        assert_eq!(decode_displayid(&edid), vec![(3024, 1964, 120, true)]);
+    }
+
+    /// An alternate mode too large for a detailed timing rides only in DisplayID: a base
+    /// descriptor would write its size modulo 4096.
+    #[test]
+    fn an_alternate_mode_too_large_for_a_detailed_timing_is_only_in_displayid() {
+        let params = EdidParams {
+            identity: Some(identity()),
+            refresh_rate: 60,
+            alt_mode: Some(DetailedMode {
+                width: 5120,
+                height: 2880,
+                refresh_hz: 60,
+            }),
+            ..EdidParams::default()
+        };
+        let edid = build(2560, 1440, &params);
+
+        assert_eq!(decode_displayid(&edid), vec![(5120, 2880, 60, false)]);
+        assert!(
+            (1..DESCRIPTOR_COUNT).all(|i| !is_detailed_timing(descriptor(&edid, i))),
+            "no base descriptor carries the alternate mode"
+        );
     }
 
     #[test]
@@ -1357,7 +1344,7 @@ mod tests {
         );
     }
 
-    /// A mode the base block cannot express gets an honest copy in a DisplayID type VII block:
+    /// A mode the base block cannot express gets an honest copy in a DisplayID Type I timing:
     /// 3024x1964 @ 120 Hz needs an 866 MHz pixel clock, 1.3x the 655.35 MHz the base detailed
     /// timing tops out at. Without this the guest is told 90 Hz and can never select 120.
     #[test]
@@ -1456,14 +1443,14 @@ mod tests {
         let edid = build(3024, 1964, &params);
         let ext = &edid[128..];
         assert_eq!(ext[0], 0x70, "DISPLAYID_EXT");
-        assert_eq!(ext[1], 0x20, "DisplayID 2.0");
+        assert_eq!(ext[1], 0x13, "DisplayID 1.3");
         assert_eq!(ext[2] as usize, DISPLAYID_BLOCK_HEADER_LEN + 20);
         assert_eq!(ext[4], 0, "no further DisplayID sections");
-        assert_eq!(ext[5], 0x22, "DATA_BLOCK_2_TYPE_7_DETAILED_TIMING");
+        assert_eq!(ext[5], 0x03, "Type I detailed timing");
         assert_eq!(ext[7], 20, "one 20-byte timing");
         // Everything past the structure and before the EDID extension checksum is padding.
         assert!(
-            ext[1 + DISPLAYID_HEADER_LEN + ext[2] as usize + 1..127]
+            ext[1 + DISPLAYID_SECTION_HEADER_LEN + ext[2] as usize + 1..127]
                 .iter()
                 .all(|b| *b == 0)
         );
@@ -1503,5 +1490,125 @@ mod tests {
             [48, 120],
             "vertical rates never need the offset"
         );
+    }
+
+    /// The base block's detailed timing as (clock in 10 kHz, width, height).
+    fn base_block_mode(edid: &[u8]) -> (u64, u32, u32) {
+        let dtd = &edid[54..72];
+        let clock = u16::from_le_bytes([dtd[0], dtd[1]]);
+        let width = dtd[2] as u32 | ((dtd[4] as u32 >> 4) << 8);
+        let height = dtd[5] as u32 | ((dtd[7] as u32 >> 4) << 8);
+        (clock as u64, width, height)
+    }
+
+    /// The pixel clock in 10 kHz, rounded to 100 kHz, with the default blanking.
+    fn expected_clock(width: u32, height: u32, refresh_rate: u32) -> u64 {
+        let pixels = (width as u64 + DEFAULT_HORIZONTAL_BLANKING as u64)
+            * (height as u64 + DEFAULT_VERTICAL_BLANKING as u64);
+        ((refresh_rate as u64).saturating_mul(pixels) / 10000 + 5) / 10 * 10
+    }
+
+    /// What a guest that doesn't read DisplayID gets: the size divided by the
+    /// smallest whole factor that fits 12 bits, its clock capped at 16 bits.
+    fn expected_base_block(width: u32, height: u32, refresh_rate: u32) -> (u64, u32, u32) {
+        let factor = width.max(height) / 4096 + 1;
+        let (width, height) = ((width / factor).max(1), (height / factor).max(1));
+        let clock = expected_clock(width, height, refresh_rate).min(u16::MAX as u64);
+        (clock, width, height)
+    }
+
+    /// The DisplayID extension's Type I timing as (clock in 10 kHz, width,
+    /// height), or None without an extension.
+    fn displayid_mode(edid: &[u8]) -> Option<(u64, u32, u32)> {
+        if edid[126] == 0 {
+            return None;
+        }
+        assert_eq!(edid[126], 1);
+        let ext = &edid[128..256];
+        assert_eq!(ext[0], 0x70);
+        let section = &ext[1..];
+        let section_length = section[1] as usize;
+        assert_eq!(section_length, 23);
+        let sum = section[..4 + section_length + 1]
+            .iter()
+            .fold(0u8, |a, &b| a.wrapping_add(b));
+        assert_eq!(sum, 0, "DisplayID section checksum");
+        assert_eq!(section[4], 0x03, "Type I timing");
+        let timing = &ext[8..];
+        assert_eq!(timing[3] & 0x80, 0x80, "preferred");
+        let field = |i: usize| u16::from_le_bytes([timing[i], timing[i + 1]]) as u32 + 1;
+        let clock = u32::from_le_bytes([timing[0], timing[1], timing[2], 0]) as u64 + 1;
+        Some((clock, field(4), field(12)))
+    }
+
+    #[test]
+    fn modes_beyond_the_base_block() {
+        for (width, height, refresh_rate) in [
+            (1920, 1080, 60),
+            (2560, 1440, 144),
+            (2392, 1800, 120),
+            (3024, 1964, 120),
+            (3840, 2160, 60),
+            (3840, 2160, 120),
+            (3840, 2160, 144),
+            (4096, 2160, 60),
+            (5120, 2880, 60),
+            (6016, 3384, 60),
+            (7680, 4320, 60),
+            (7680, 4320, 120),
+            (8192, 8192, 60),
+            (8192, 2, 60),
+        ] {
+            let params = EdidParams {
+                refresh_rate,
+                ..EdidParams::default()
+            };
+            let edid = EdidInfo::new(width, height, &params).bytes();
+
+            for block in edid.chunks(EDID_DATA_LENGTH) {
+                let sum = block.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+                assert_eq!(sum, 0, "{width}x{height}@{refresh_rate} checksum");
+            }
+            let mode = (expected_clock(width, height, refresh_rate), width, height);
+            let base_block = base_block_mode(&edid);
+            assert_eq!(
+                displayid_mode(&edid).unwrap_or(base_block),
+                mode,
+                "{width}x{height}@{refresh_rate} preferred mode"
+            );
+            assert_eq!(
+                base_block,
+                expected_base_block(width, height, refresh_rate),
+                "{width}x{height}@{refresh_rate} base block"
+            );
+        }
+    }
+
+    #[test]
+    fn base_block_only_when_the_mode_fits() {
+        let edid = EdidInfo::new(3840, 2160, &EdidParams::default()).bytes();
+        assert_eq!(edid.len(), EDID_DATA_LENGTH);
+        assert_eq!(edid[126], 0);
+    }
+
+    #[test]
+    fn base_block_only_when_the_mode_fits_neither() {
+        for (width, height, refresh_rate) in [
+            (16384, 16384, 610),
+            (65537, 1080, 60),
+            (65536, 65536, u32::MAX),
+        ] {
+            let params = EdidParams {
+                refresh_rate,
+                ..EdidParams::default()
+            };
+            let edid = EdidInfo::new(width, height, &params).bytes();
+            assert_eq!(edid.len(), EDID_DATA_LENGTH);
+            assert_eq!(edid[126], 0);
+            assert_eq!(
+                base_block_mode(&edid),
+                expected_base_block(width, height, refresh_rate)
+            );
+        }
     }
 }
