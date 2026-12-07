@@ -6,7 +6,6 @@
 // found in the THIRD-PARTY file.
 
 use devices::legacy::VcpuList;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::{fmt, io};
 
@@ -467,31 +466,19 @@ impl MMIODeviceManager {
         &self.device_info
     }
 
-    /// limina: the registered devices keyed by `(type, label)`, for the snapshot and quiesce
-    /// code written against the name-keyed table. Upstream registers devices without names, so
-    /// the label is the device type and its registration index.
-    fn id_to_dev_info(&self) -> HashMap<(DeviceType, String), MMIODeviceInfo> {
-        self.device_info
-            .iter()
-            .enumerate()
-            .map(|(index, (dtype, info))| ((*dtype, format!("{dtype}{index}")), info.clone()))
-            .collect()
-    }
-
-    /// Gets the specified device.
-    pub fn get_device(
+    /// limina: every registered virtio-mmio transport, in registration order, with its virtio
+    /// type, a label for logs and its bus device. Devices are registered without names, so the
+    /// label is the type and MMIO base: what a snapshot identifies a device by.
+    fn virtio_transports(
         &self,
-        device_type: DeviceType,
-        device_id: &str,
-    ) -> Option<&Mutex<dyn BusDevice>> {
-        if let Some(dev_info) = self
-            .id_to_dev_info()
-            .get(&(device_type, device_id.to_string()))
-            && let Some((_, device)) = self.bus.get_device(dev_info.addr)
-        {
-            return Some(device);
-        }
-        None
+    ) -> impl Iterator<Item = (u32, String, &MMIODeviceInfo, &Mutex<dyn BusDevice>)> {
+        self.device_info.iter().filter_map(|(dtype, info)| {
+            let DeviceType::Virtio(type_id) = *dtype else {
+                return None;
+            };
+            let (_, device) = self.bus.get_device(info.addr)?;
+            Some((type_id, format!("{dtype}@{:#x}", info.addr), info, device))
+        })
     }
 
     /// limina M9.2: snapshot every virtio-mmio device as `(virtio type id, id, device_status)`.
@@ -511,22 +498,13 @@ impl MMIODeviceManager {
     pub fn virtio_status_changes(&self) -> Vec<(u32, String, u32, u64)> {
         use devices::virtio::MmioTransport;
         let mut out = Vec::new();
-        for (dtype, id) in self.id_to_dev_info().keys() {
-            if let DeviceType::Virtio(type_id) = *dtype
-                && let Some(dev) = self.get_device(*dtype, id)
-            {
-                let guard = dev.lock().unwrap();
-                // Deref to `&dyn BusDevice` so `as_any` dispatches via the supertrait vtable
-                // (not the blanket `impl<T: Any> AsAny for T` on the non-'static MutexGuard).
-                let dev_ref: &dyn BusDevice = &*guard;
-                if let Some(mmio) = dev_ref.as_any().downcast_ref::<MmioTransport>() {
-                    out.push((
-                        type_id,
-                        id.clone(),
-                        mmio.device_status(),
-                        mmio.status_changed_at(),
-                    ));
-                }
+        for (type_id, id, _, dev) in self.virtio_transports() {
+            let guard = dev.lock().unwrap();
+            // Deref to `&dyn BusDevice` so `as_any` dispatches via the supertrait vtable
+            // (not the blanket `impl<T: Any> AsAny for T` on the non-'static MutexGuard).
+            let dev_ref: &dyn BusDevice = &*guard;
+            if let Some(mmio) = dev_ref.as_any().downcast_ref::<MmioTransport>() {
+                out.push((type_id, id, mmio.device_status(), mmio.status_changed_at()));
             }
         }
         out
@@ -536,9 +514,9 @@ impl MMIODeviceManager {
     /// restore can refuse a machine whose devices moved.
     pub fn device_slots(&self) -> Vec<crate::vmm::snapshot::DeviceSlot> {
         let mut slots: Vec<_> = self
-            .id_to_dev_info()
+            .device_info
             .iter()
-            .filter_map(|((dtype, _), info)| match *dtype {
+            .filter_map(|(dtype, info)| match *dtype {
                 DeviceType::Virtio(type_id) => Some(crate::vmm::snapshot::DeviceSlot {
                     type_id,
                     mmio_base: info.addr,
@@ -556,13 +534,8 @@ impl MMIODeviceManager {
     pub fn device_fingerprints(&self) -> Vec<crate::vmm::snapshot::DeviceFingerprint> {
         use devices::virtio::MmioTransport;
         let mut prints: Vec<_> = self
-            .id_to_dev_info()
-            .iter()
-            .filter_map(|((dtype, id), info)| {
-                let DeviceType::Virtio(type_id) = *dtype else {
-                    return None;
-                };
-                let dev = self.get_device(*dtype, id)?;
+            .virtio_transports()
+            .filter_map(|(type_id, _, info, dev)| {
                 let mut guard = dev.lock().unwrap();
                 let dev_ref: &mut dyn devices::BusDevice = &mut *guard;
                 let mmio = dev_ref.as_mut_any().downcast_mut::<MmioTransport>()?;
@@ -589,19 +562,13 @@ impl MMIODeviceManager {
     pub fn dump_gates(&self) -> Vec<(u32, String, Arc<devices::virtio::DumpGate>)> {
         use devices::virtio::MmioTransport;
         let mut out = Vec::new();
-        for (dtype, id) in self.id_to_dev_info().keys() {
-            let DeviceType::Virtio(type_id) = *dtype else {
-                continue;
-            };
-            let Some(dev) = self.get_device(*dtype, id) else {
-                continue;
-            };
+        for (type_id, id, _, dev) in self.virtio_transports() {
             let mut guard = dev.lock().unwrap();
             let dev_ref: &mut dyn BusDevice = &mut *guard;
             if let Some(mmio) = dev_ref.as_mut_any().downcast_mut::<MmioTransport>()
                 && let Some(gate) = mmio.locked_device().dump_gate()
             {
-                out.push((type_id, id.clone(), gate));
+                out.push((type_id, id, gate));
             }
         }
         out
@@ -617,13 +584,7 @@ impl MMIODeviceManager {
         use crate::vmm::snapshot::{DeviceTransportState, QueueRegs};
         use devices::virtio::MmioTransport;
         let mut out = Vec::new();
-        for ((dtype, id), dev_info) in self.id_to_dev_info().iter() {
-            let DeviceType::Virtio(type_id) = *dtype else {
-                continue;
-            };
-            let Some(dev) = self.get_device(*dtype, id) else {
-                continue;
-            };
+        for (type_id, _, dev_info, dev) in self.virtio_transports() {
             let guard = dev.lock().unwrap();
             let dev_ref: &dyn BusDevice = &*guard;
             let Some(mmio) = dev_ref.as_any().downcast_ref::<MmioTransport>() else {
@@ -676,13 +637,10 @@ impl MMIODeviceManager {
         use devices::virtio::MmioTransport;
         for st in states {
             // Locate the device by identity: same virtio type at the same mmio base + irq.
-            let devices = self.id_to_dev_info();
-            let matched = devices.iter().find(|((dtype, _), info)| {
-                matches!(*dtype, DeviceType::Virtio(t) if t == st.type_id)
-                    && info.addr == st.mmio_base
-                    && info.irq == st.irq
+            let matched = self.virtio_transports().find(|(type_id, _, info, _)| {
+                *type_id == st.type_id && info.addr == st.mmio_base && info.irq == st.irq
             });
-            let Some(((dtype, id), _)) = matched else {
+            let Some((_, _, _, dev)) = matched else {
                 return Err(format!(
                     "restore: no virtio device type={} @0x{:x} irq={} (layout drift)",
                     st.type_id, st.mmio_base, st.irq
@@ -704,23 +662,21 @@ impl MMIODeviceManager {
             // DRIVER_OK, no queue writes — and the transport re-arms from this seed at activation
             // (see MmioTransport::rearm_queues_from_stash). Without it, the guest drives DRIVER_OK
             // onto dead queues and every GPU command waits forever (the M9.3 restore wedge).
-            if let Some(dev) = self.get_device(*dtype, id) {
-                let mut guard = dev.lock().unwrap();
-                let dev_ref: &mut dyn devices::BusDevice = &mut *guard;
-                if let Some(mmio) = dev_ref.as_mut_any().downcast_mut::<MmioTransport>() {
-                    mmio.seed_queue_regs(
-                        st.queues
-                            .iter()
-                            .map(|q| devices::virtio::QueueRegs {
-                                size: q.size,
-                                ready: q.ready,
-                                desc: q.desc,
-                                avail: q.avail,
-                                used: q.used,
-                            })
-                            .collect(),
-                    );
-                }
+            let mut guard = dev.lock().unwrap();
+            let dev_ref: &mut dyn devices::BusDevice = &mut *guard;
+            if let Some(mmio) = dev_ref.as_mut_any().downcast_mut::<MmioTransport>() {
+                mmio.seed_queue_regs(
+                    st.queues
+                        .iter()
+                        .map(|q| devices::virtio::QueueRegs {
+                            size: q.size,
+                            ready: q.ready,
+                            desc: q.desc,
+                            avail: q.avail,
+                            used: q.used,
+                        })
+                        .collect(),
+                );
             }
         }
         Ok(())
