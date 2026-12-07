@@ -5,7 +5,7 @@ use std::io::IsTerminal;
 use std::marker::PhantomData;
 #[cfg(feature = "blk")]
 use std::num::NonZeroUsize;
-#[cfg(all(feature = "net", not(target_os = "windows")))]
+#[cfg(all(any(feature = "net", feature = "gpu"), not(target_os = "windows")))]
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
@@ -30,6 +30,8 @@ use crate::vmm::device_manager::shm::ShmManager;
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
 use devices::display::{DisplayInfo, DisplayInfoEdid, PhysicalSize};
 use devices::legacy::IrqChip;
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+use devices::virtio::CrossDomainChannel;
 #[cfg(not(feature = "tee"))]
 use devices::virtio::balloon::FreePageReportingMode;
 #[cfg(feature = "blk")]
@@ -38,6 +40,10 @@ use devices::virtio::block::{DiskFormat, SyncMode};
 use devices::virtio::fs::virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent};
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 pub use devices::virtio::fs::{CachePolicy, PermissionSemantics};
+#[cfg(feature = "gpu")]
+use devices::virtio::gpu::GpuBackendConfig;
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+use devices::virtio::gpu::GpuError;
 #[cfg(feature = "gpu")]
 use devices::virtio::gpu::ext::{DOORBELL_STRIDE, DoorbellDevice, GpuExtConfig, GpuExtension};
 #[cfg(feature = "gpu")]
@@ -2457,15 +2463,24 @@ impl DisplayBackend {
 export_bitflags! {
     #[cfg(feature = "gpu")]
     bitflags::bitflags! {
+        /// Guest capsets for a virtio GPU.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub struct VirglRendererFlags: u32 {
-            const USE_EGL            = 0x001;
-            const THREAD_SYNC        = 0x002;
-            const USE_SURFACELESS    = 0x008;
-            const VENUS              = 0x040;
-            const NO_VIRGL           = 0x080;
-            const USE_ASYNC_FENCE_CB = 0x100;
-            const RENDER_SERVER      = 0x200;
+        pub struct GpuCapset: u64 {
+            /// Legacy VirGL capset for OpenGL acceleration (virglrenderer).
+            const LEGACY_VIRGL       = 0x002;
+            /// VirGL2 for OpenGL acceleration (virglrenderer).
+            const VIRGL2             = 0x004;
+            /// Both `LEGACY_VIRGL` and `VIRGL2` (virglrenderer).
+            const VIRGL              = 0x006;
+            /// Gfxstream Vulkan acceleration.
+            const GFXSTREAM_VULKAN   = 0x008;
+            /// Venus for Vulkan acceleration (virglrenderer). Enables the render server.
+            const VENUS              = 0x010;
+            /// Cross-domain resource sharing and configured host channels.
+            const CROSS_DOMAIN       = 0x020;
+            /// DRM native contexts (virglrenderer).
+            const DRM                = 0x040;
+            const GFXSTREAM_GLES     = 0x100;
         }
     }
 }
@@ -2474,13 +2489,13 @@ export_bitflags! {
 #[cfg(feature = "gpu")]
 const EXT_DOORBELL_WINDOW: usize = 256 * DOORBELL_STRIDE as usize;
 
-/// A virtio GPU device with virgl 3D acceleration.
+/// A virtio GPU device.
 #[cfg(feature = "gpu")]
 pub struct GpuDevice {
-    virgl_flags: u32,
-    software_2d: bool,
+    backend_config: GpuBackendConfig,
     backend: DisplayBackend,
     shm_size: usize,
+    software_2d: bool,
     pipeline_cache_key: Option<devices::virtio::PipelineCacheKey>,
     /// limina: the native-context extension's embedder and arena window size.
     ext: Option<(Arc<dyn GpuExtension>, usize)>,
@@ -2491,15 +2506,70 @@ pub struct GpuDevice {
 impl GpuDevice {
     const DEFAULT_SHM_SIZE: usize = 1 << 33;
 
-    pub fn new(virgl_flags: VirglRendererFlags, backend: DisplayBackend) -> Self {
-        Self {
-            virgl_flags: virgl_flags.bits(),
-            software_2d: false,
-            backend,
+    /// Create a GPU device with the requested guest capsets and a no-op display backend.
+    ///
+    /// An empty mask selects Rutabaga's CPU-backed 2D backend.
+    /// `CROSS_DOMAIN` can be used alone or with either renderer.
+    /// Unknown bits or capsets from both renderers return `InvalidParam`.
+    /// Virglrenderer capsets require `gpu-virglrenderer`. Requesting a renderer missing from
+    /// the build returns `FeatureDisabled`, as gfxstream capsets always do: the in-tree
+    /// rutabaga has no gfxstream.
+    pub fn new(capsets: GpuCapset) -> Result<Self, VmmError> {
+        let virglrenderer = GpuCapset::VIRGL | GpuCapset::VENUS | GpuCapset::DRM;
+        let gfxstream = GpuCapset::GFXSTREAM_VULKAN | GpuCapset::GFXSTREAM_GLES;
+        let has_virglrenderer = capsets.intersects(virglrenderer);
+        let has_gfxstream = capsets.intersects(gfxstream);
+        if !GpuCapset::all().contains(capsets) || (has_gfxstream && has_virglrenderer) {
+            return Err(VmmError::InvalidParam());
+        }
+        if (has_virglrenderer && !cfg!(feature = "gpu-virglrenderer")) || has_gfxstream {
+            return Err(VmmError::FeatureDisabled());
+        }
+
+        Ok(Self {
+            backend_config: GpuBackendConfig::new(capsets.bits()),
+            backend: DisplayBackend::new_noop(),
             shm_size: Self::DEFAULT_SHM_SIZE,
+            software_2d: false,
             pipeline_cache_key: None,
             ext: None,
-        }
+        })
+    }
+
+    /// Replace the display backend and its scanouts.
+    pub fn set_display_backend(&mut self, backend: DisplayBackend) {
+        self.backend = backend;
+    }
+
+    /// Use EGL for the host renderer. Defaults to off.
+    pub fn use_egl(mut self, enable: bool) -> Self {
+        self.backend_config.set_use_egl(enable);
+        self
+    }
+
+    /// Use GLES for virglrenderer's host context.
+    /// For gfxstream, the GLES capset controls GLES support.
+    pub fn use_gles(mut self, enable: bool) -> Self {
+        self.backend_config.set_use_gles(enable);
+        self
+    }
+
+    pub fn use_surfaceless(mut self, enable: bool) -> Self {
+        self.backend_config.set_use_surfaceless(enable);
+        self
+    }
+
+    /// Use the virglrenderer render server. Venus always enables it.
+    pub fn render_server(mut self, enable: bool) -> Self {
+        self.backend_config.set_render_server(enable);
+        self
+    }
+
+    /// Take ownership of a virglrenderer server descriptor and enable the server.
+    /// Pass `None` to clear the descriptor.
+    #[cfg(not(target_os = "windows"))]
+    pub fn set_render_server_fd(&mut self, fd: Option<OwnedFd>) {
+        self.backend_config.set_render_server_fd(fd);
     }
 
     pub fn shm_size(mut self, size: usize) -> Self {
@@ -2507,9 +2577,59 @@ impl GpuDevice {
         self
     }
 
+    // TODO: Replace &str with &Path in both path setters in a follow-up ffier upgrade PR.
+    /// Set or clear one host socket path. Setting a path requires `CROSS_DOMAIN`.
+    /// Pass `None` (`KRUN_STR(NULL)` in C) to clear the path.
+    #[cfg(target_os = "linux")]
+    pub fn set_cross_domain_channel_path(
+        &mut self,
+        channel: CrossDomainChannel,
+        path: Option<&str>,
+    ) -> Result<(), VmmError> {
+        self.backend_config
+            .set_cross_domain_channel_path(channel, path.map(PathBuf::from))
+            .map_err(|_| VmmError::InvalidParam())
+    }
+
+    /// Discover one Wayland, X11, or PipeWire socket from the host environment.
+    /// Setting a path requires `CROSS_DOMAIN`.
+    #[cfg(target_os = "linux")]
+    pub fn set_cross_domain_channel_from_env(
+        &mut self,
+        channel: CrossDomainChannel,
+    ) -> Result<(), VmmError> {
+        self.backend_config
+            .set_cross_domain_channel_from_env(channel)
+            .map_err(|error| match error {
+                GpuError::CrossDomainPathUnavailable => {
+                    VmmError::MissingConfig(format!("{channel:?} host socket path"))
+                }
+                _ => VmmError::InvalidParam(),
+            })
+    }
+
+    /// Set or clear the DRM render node for virglrenderer EGL.
+    /// Setting a path requires a capset mask without `CROSS_DOMAIN`.
+    #[cfg(target_os = "linux")]
+    pub fn set_drm_render_node(&mut self, path: Option<&str>) -> Result<(), VmmError> {
+        self.backend_config
+            .set_drm_render_node(path.map(PathBuf::from))
+            .map_err(|_| VmmError::InvalidParam())
+    }
+
+    /// limina: further virglrenderer flags (`VIRGL_RENDERER_*` bits such as thread sync, async
+    /// fence callbacks and video), passed to the renderer as they are. The capsets still pick
+    /// virgl, venus and DRM, and the setters above add their own bits.
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    pub fn virglrenderer_flags(mut self, flags: u32) -> Self {
+        self.backend_config.set_virglrenderer_flags(flags);
+        self
+    }
+
     /// limina: run the virtio-gpu in software-2D-only mode — skip virglrenderer/rutabaga init
     /// (no host GL/Metal renderer) and serve only the 2D scanout path. The compatibility
     /// floor (tier-1) for GL-less hosts. When false, the device inits the renderer normally.
+    #[cfg_attr(feature = "ffi", ffier(skip))]
     pub fn software_2d(mut self, software_2d: bool) -> Self {
         self.software_2d = software_2d;
         self
@@ -2532,6 +2652,13 @@ impl GpuDevice {
         self.ext = Some((ext, arena_window));
         self
     }
+
+    /// limina: an empty capset mask is the software-2D device, which serves the 2D commands
+    /// itself, rather than a renderer that advertises nothing.
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    fn software_2d_only(&self) -> bool {
+        self.software_2d || self.backend_config.capset_mask() == 0
+    }
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"gpu\""))]
@@ -2544,7 +2671,7 @@ impl<'a> AttachDevice<'a> for GpuDevice {
             gpu_ext: self
                 .ext
                 .as_ref()
-                .filter(|_| !self.software_2d)
+                .filter(|_| !self.software_2d_only())
                 .map(|(_, arenas)| (EXT_DOORBELL_WINDOW, *arenas)),
             ..Default::default()
         }
@@ -2552,11 +2679,12 @@ impl<'a> AttachDevice<'a> for GpuDevice {
 
     #[cfg_attr(feature = "ffi", ffier(skip))]
     fn attach(self: Box<Self>, ctx: &mut AttachContext) -> Result<(), VmmError> {
+        let software_2d = self.software_2d_only();
         let displays: Box<[DisplayInfo]> = self.backend.displays.into_boxed_slice();
 
         let mut gpu = devices::virtio::Gpu::new(
-            self.virgl_flags,
-            self.software_2d,
+            self.backend_config,
+            software_2d,
             displays,
             self.backend.inner,
             #[cfg(target_os = "macos")]
@@ -2914,6 +3042,37 @@ mod display_backend_tests {
     #[test]
     fn noop_display_backend_instantiates() {
         DisplayBackend::new_noop().inner.create_instance().unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "gpu"))]
+mod gpu_device_tests {
+    use super::{GpuCapset, GpuDevice};
+    use crate::api::error::VmmError;
+
+    #[test]
+    fn an_empty_capset_mask_is_the_software_2d_device() {
+        assert!(
+            GpuDevice::new(GpuCapset::empty())
+                .unwrap()
+                .software_2d_only()
+        );
+    }
+
+    #[cfg(feature = "gpu-virglrenderer")]
+    #[test]
+    fn a_renderer_capset_keeps_the_renderer() {
+        let gpu = GpuDevice::new(GpuCapset::VIRGL | GpuCapset::VENUS).unwrap();
+        assert!(!gpu.software_2d_only());
+        assert!(gpu.software_2d(true).software_2d_only());
+    }
+
+    #[test]
+    fn gfxstream_capsets_are_not_built_in() {
+        assert!(matches!(
+            GpuDevice::new(GpuCapset::GFXSTREAM_VULKAN),
+            Err(VmmError::FeatureDisabled())
+        ));
     }
 }
 

@@ -31,7 +31,7 @@ use super::protocol::{
     GpuCommand, GpuResponse, VIRTIO_GPU_BLOB_MEM_HOST3D, VirtioGpuResult, virtio_gpu_ctrl_hdr,
     virtio_gpu_mem_entry,
 };
-use super::virtio_gpu::{GpuActivation, VirtioGpu};
+use super::virtio_gpu::{GpuActivation, GpuBackendConfig, VirtioGpu};
 use crate::display::DisplayInfo;
 use crate::virtio::fs::ExportTable;
 use crate::virtio::gpu::device::DisplayUpdate;
@@ -113,7 +113,7 @@ pub struct Worker {
     /// registered once and outlives any activation). `None` while inactive.
     active: Arc<Mutex<Option<GpuActivation>>>,
     shm_region: VirtioShmRegion,
-    virgl_flags: u32,
+    backend_config: Option<GpuBackendConfig>,
     /// limina: serve only the software-2D scanout path; don't init virglrenderer/rutabaga.
     software_2d: bool,
     #[cfg(target_os = "macos")]
@@ -153,7 +153,7 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         shm_region: VirtioShmRegion,
-        virgl_flags: u32,
+        backend_config: GpuBackendConfig,
         software_2d: bool,
         stop_fd: EventFd,
         cmd_rx: std::sync::mpsc::Receiver<WorkerCmd>,
@@ -181,7 +181,7 @@ impl Worker {
             cmd_rx,
             active,
             shm_region,
-            virgl_flags,
+            backend_config: Some(backend_config),
             software_2d,
             #[cfg(target_os = "macos")]
             map_sender,
@@ -213,7 +213,7 @@ impl Worker {
         // fence handler reaches the current activation's queue/mem/interrupt through `active`.
         let mut virtio_gpu = VirtioGpu::new(
             self.active.clone(),
-            self.virgl_flags,
+            self.backend_config.take().unwrap_or_default(),
             self.software_2d,
             #[cfg(target_os = "macos")]
             self.map_sender.clone(),

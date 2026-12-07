@@ -22,7 +22,7 @@ use super::defs::uapi::virtio_gpu_config;
 use super::ext::{GpuExtConfig, SHM_ID_ARENAS, SHM_ID_DOORBELLS, VIRTIO_GPU_F_LIMINA_EXT};
 use super::protocol::VIRTIO_GPU_EVENT_DISPLAY;
 use super::timing::{SHM_ID_TIMING, TIMING_SIZE};
-use super::virtio_gpu::GpuActivation;
+use super::virtio_gpu::{GpuActivation, GpuBackendConfig};
 use super::worker::{Worker, WorkerCmd};
 use crate::display::{DisplayInfo, EdidParams};
 use crate::virtio::InterruptTransport;
@@ -162,7 +162,10 @@ pub struct Gpu {
     pub(crate) acked_features: u64,
     pub(crate) device_state: DeviceState,
     shm_region: Option<VirtioShmRegion>,
-    virgl_flags: u32,
+    /// The renderer's configuration, handed to the worker when it is spawned.
+    backend_config: Option<GpuBackendConfig>,
+    /// The capsets requested, kept for the config space after the worker took the rest.
+    capset_mask: u64,
     /// limina: serve only software-2D scanout; don't init virglrenderer/rutabaga (see module).
     software_2d: bool,
     #[cfg(target_os = "macos")]
@@ -215,7 +218,7 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(
-        virgl_flags: u32,
+        backend_config: GpuBackendConfig,
         software_2d: bool,
         displays: Box<[DisplayInfo]>,
         display_backend: DisplayBackend<'static>,
@@ -230,7 +233,8 @@ impl Gpu {
             acked_features: 0,
             device_state: DeviceState::Inactive,
             shm_region: None,
-            virgl_flags,
+            capset_mask: backend_config.capset_mask,
+            backend_config: Some(backend_config),
             software_2d,
             #[cfg(target_os = "macos")]
             map_sender,
@@ -365,7 +369,7 @@ impl Gpu {
             let active: Arc<Mutex<Option<GpuActivation>>> = Arc::new(Mutex::new(None));
             let worker = Worker::new(
                 shm_region,
-                self.virgl_flags,
+                self.backend_config.take().unwrap_or_default(),
                 self.software_2d,
                 self.worker_stopfd.try_clone().unwrap(),
                 rx,
@@ -466,16 +470,12 @@ impl VirtioDevice for Gpu {
             events_clear: 0,
             num_scanouts: self.displays.len() as u32,
             // No renderer in software-2D-only mode → no capsets to advertise. Otherwise
-            // advertise exactly the capsets our renderer backs for these flags (venus-only
-            // under NO_VIRGL), so the guest doesn't enumerate and probe capsets we can't
-            // serve. This is the pop-count of the same mask create_rutabaga() passes to the
-            // builder — derived from virgl_flags, so it's stable before the renderer exists
-            // (the guest reads this config field during device probe, pre-activate).
+            // advertise exactly the requested capsets, the mask create_rutabaga() gives the
+            // builder: the guest reads this during probe, before the renderer exists.
             num_capsets: if self.software_2d {
                 0
             } else {
-                super::virtio_gpu::VirtioGpu::capset_mask_from_virgl_flags(self.virgl_flags)
-                    .count_ones()
+                self.capset_mask.count_ones()
             },
             blob_alignment: self.blob_alignment,
         };
@@ -737,7 +737,7 @@ mod tests {
     fn test_gpu() -> Gpu {
         let backend = StubBackend::into_display_backend(None);
         Gpu::new(
-            0,
+            GpuBackendConfig::default(),
             true, // software_2d -> no rutabaga, no renderer init
             Vec::<DisplayInfo>::new().into_boxed_slice(),
             backend,
@@ -797,7 +797,7 @@ mod tests {
     #[test]
     fn blob_alignment_offered() {
         let gpu = Gpu::new(
-            0,
+            GpuBackendConfig::default(),
             false,
             Box::new([]),
             NoopDisplayBackend::into_display_backend(None),
