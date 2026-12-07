@@ -674,8 +674,8 @@ mod tests {
     use crate::legacy::DummyIrqChip;
     use crate::virtio::{InterruptTransport, Queue};
     use krun_display::{
-        DisplayBackendBasicFramebuffer, DisplayBackendError, DisplayBackendNew, IntoDisplayBackend,
-        Rect, ResourceFormat,
+        DisplayBackend, DisplayBackendBasicFramebuffer, DisplayBackendError, DisplayBackendNew,
+        IntoDisplayBackend, Rect, ResourceFormat, basic_framebuffer_backend,
     };
     use std::sync::Arc;
     use vm_memory::GuestAddress;
@@ -719,6 +719,11 @@ mod tests {
             _rect: Option<&Rect>,
         ) -> Result<(), DisplayBackendError> {
             Ok(())
+        }
+    }
+    impl IntoDisplayBackend<()> for StubBackend {
+        fn into_display_backend(userdata: Option<&()>) -> DisplayBackend<'_> {
+            basic_framebuffer_backend::display_backend::<(), Self>(userdata)
         }
     }
 
