@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use std::thread;
 
 use anyhow::Context;
-use krun::{DeviceManager, DiskFormat, KernelFormat, VirglRendererFlags};
+use krun::{DeviceManager, DiskFormat, GpuCapset, KernelFormat};
 
 #[derive(Debug, Copy, Clone)]
 pub enum PhysicalSize {
@@ -377,14 +377,10 @@ fn krun_thread(
         vhost_gpu.set_display_backend(display_backend);
         devices.add(vhost_gpu);
     } else {
-        let gpu = krun::GpuDevice::new(
-            VirglRendererFlags::USE_EGL
-                | VirglRendererFlags::VENUS
-                | VirglRendererFlags::RENDER_SERVER
-                | VirglRendererFlags::THREAD_SYNC
-                | VirglRendererFlags::USE_ASYNC_FENCE_CB,
-            display_backend,
-        );
+        let mut gpu = krun::GpuDevice::new(GpuCapset::VIRGL | GpuCapset::VENUS)
+            .map_err(|e| anyhow::anyhow!("GpuDevice::new: {e}"))?;
+        gpu.set_use_egl(true);
+        gpu.set_display_backend(display_backend);
         devices.add(gpu);
     }
     #[cfg(not(target_os = "linux"))]
@@ -392,14 +388,10 @@ fn krun_thread(
         if args.vhost_user_gpu.is_some() {
             anyhow::bail!("vhost-user-gpu is only supported on Linux");
         }
-        let gpu = krun::GpuDevice::new(
-            VirglRendererFlags::USE_EGL
-                | VirglRendererFlags::VENUS
-                | VirglRendererFlags::RENDER_SERVER
-                | VirglRendererFlags::THREAD_SYNC
-                | VirglRendererFlags::USE_ASYNC_FENCE_CB,
-            display_backend,
-        );
+        let mut gpu = krun::GpuDevice::new(GpuCapset::VIRGL | GpuCapset::VENUS)
+            .map_err(|e| anyhow::anyhow!("GpuDevice::new: {e}"))?;
+        gpu.set_use_egl(true);
+        gpu.set_display_backend(display_backend);
         devices.add(gpu);
     }
 

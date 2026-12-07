@@ -5,7 +5,7 @@ use std::io::IsTerminal;
 use std::marker::PhantomData;
 #[cfg(feature = "blk")]
 use std::num::NonZeroUsize;
-#[cfg(all(feature = "net", not(target_os = "windows")))]
+#[cfg(all(any(feature = "net", feature = "gpu"), not(target_os = "windows")))]
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
@@ -29,6 +29,8 @@ use crate::vmm::builder::{attach_mmio_device, setup_terminal_raw_mode};
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
 use devices::display::{DisplayInfo, DisplayInfoEdid, PhysicalSize};
 use devices::legacy::IrqChip;
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+use devices::virtio::CrossDomainChannel;
 #[cfg(not(feature = "tee"))]
 use devices::virtio::balloon::FreePageReportingMode;
 #[cfg(feature = "blk")]
@@ -37,6 +39,10 @@ use devices::virtio::block::{DiskFormat, SyncMode};
 use devices::virtio::fs::virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent};
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 pub use devices::virtio::fs::{CachePolicy, PermissionSemantics};
+#[cfg(feature = "gpu")]
+use devices::virtio::gpu::GpuBackendConfig;
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+use devices::virtio::gpu::GpuError;
 #[cfg(feature = "gpu")]
 use devices::virtio::gpu::ext::{DOORBELL_STRIDE, DoorbellDevice, GpuExtConfig, GpuExtension};
 #[cfg(feature = "gpu")]
@@ -2623,15 +2629,24 @@ impl DisplayBackend {
 export_bitflags! {
     #[cfg(feature = "gpu")]
     bitflags::bitflags! {
+        /// Guest capsets for a virtio GPU.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub struct VirglRendererFlags: u32 {
-            const USE_EGL            = 0x001;
-            const THREAD_SYNC        = 0x002;
-            const USE_SURFACELESS    = 0x008;
-            const VENUS              = 0x040;
-            const NO_VIRGL           = 0x080;
-            const USE_ASYNC_FENCE_CB = 0x100;
-            const RENDER_SERVER      = 0x200;
+        pub struct GpuCapset: u64 {
+            /// Legacy VirGL capset for OpenGL acceleration (virglrenderer).
+            const LEGACY_VIRGL       = 0x002;
+            /// VirGL2 for OpenGL acceleration (virglrenderer).
+            const VIRGL2             = 0x004;
+            /// Both `LEGACY_VIRGL` and `VIRGL2` (virglrenderer).
+            const VIRGL              = 0x006;
+            /// Gfxstream Vulkan acceleration.
+            const GFXSTREAM_VULKAN   = 0x008;
+            /// Venus for Vulkan acceleration (virglrenderer). Enables the render server.
+            const VENUS              = 0x010;
+            /// Cross-domain resource sharing and configured host channels.
+            const CROSS_DOMAIN       = 0x020;
+            /// DRM native contexts (virglrenderer).
+            const DRM                = 0x040;
+            const GFXSTREAM_GLES     = 0x100;
         }
     }
 }
@@ -2640,16 +2655,18 @@ export_bitflags! {
 #[cfg(feature = "gpu")]
 const EXT_DOORBELL_WINDOW: usize = 256 * DOORBELL_STRIDE as usize;
 
-/// A virtio GPU device with virgl 3D acceleration.
+/// A virtio GPU device.
 #[cfg(feature = "gpu")]
 pub struct GpuDevice {
-    virgl_flags: u32,
-    software_2d: bool,
+    backend_config: GpuBackendConfig,
     backend: DisplayBackend,
     shm_size: usize,
+    software_2d: bool,
     pipeline_cache_key: Option<devices::virtio::PipelineCacheKey>,
     /// limina: the native-context extension's embedder and arena window size.
     ext: Option<(Arc<dyn GpuExtension>, usize)>,
+    #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+    export_table: Option<devices::virtio::fs::ExportTable>,
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(send, cfg = "feature = \"gpu\""))]
@@ -2657,24 +2674,198 @@ pub struct GpuDevice {
 impl GpuDevice {
     const DEFAULT_SHM_SIZE: usize = 1 << 33;
 
-    pub fn new(virgl_flags: VirglRendererFlags, backend: DisplayBackend) -> Self {
-        Self {
-            virgl_flags: virgl_flags.bits(),
-            software_2d: false,
-            backend,
+    /// Create a GPU device with the requested guest capsets and a no-op display backend.
+    ///
+    /// An empty mask selects Rutabaga's CPU-backed 2D backend.
+    /// `CROSS_DOMAIN` can be used alone or with either renderer.
+    /// Virglrenderer capsets require `gpu-virglrenderer`. Unknown bits, capsets from both
+    /// renderers, or a renderer missing from the build return [`ConfigurationError::InvalidArg`],
+    /// as gfxstream capsets always do: the in-tree rutabaga has no gfxstream.
+    pub fn new(capsets: GpuCapset) -> Result<Self, ConfigurationError> {
+        let virglrenderer = GpuCapset::VIRGL | GpuCapset::VENUS | GpuCapset::DRM;
+        let gfxstream = GpuCapset::GFXSTREAM_VULKAN | GpuCapset::GFXSTREAM_GLES;
+        let has_virglrenderer = capsets.intersects(virglrenderer);
+        let has_gfxstream = capsets.intersects(gfxstream);
+        if !GpuCapset::all().contains(capsets) {
+            return Err(ConfigurationError::invalid_arg(
+                "capsets",
+                format!("unknown GPU capset bits {:#x}", capsets.bits()),
+            ));
+        }
+        if has_gfxstream && has_virglrenderer {
+            return Err(ConfigurationError::invalid_arg(
+                "capsets",
+                "GPU capsets mix virglrenderer and gfxstream",
+            ));
+        }
+        if has_virglrenderer && !cfg!(feature = "gpu-virglrenderer") {
+            return Err(ConfigurationError::invalid_arg(
+                "capsets",
+                "virglrenderer capsets need the gpu-virglrenderer feature",
+            ));
+        }
+        if has_gfxstream {
+            return Err(ConfigurationError::invalid_arg(
+                "capsets",
+                "gfxstream capsets are not supported by the in-tree rutabaga",
+            ));
+        }
+
+        Ok(Self {
+            backend_config: GpuBackendConfig::new(capsets.bits()),
+            backend: DisplayBackend::new_noop(),
             shm_size: Self::DEFAULT_SHM_SIZE,
+            software_2d: false,
             pipeline_cache_key: None,
             ext: None,
+            #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+            export_table: None,
+        })
+    }
+
+    /// Replace the display backend and its scanouts.
+    pub fn set_display_backend(&mut self, backend: DisplayBackend) {
+        self.backend = backend;
+    }
+
+    /// Let `fs` hand guest-exported host file descriptors to this GPU backend.
+    ///
+    /// Required for cross-domain shared memory (X11 sync fences, shared
+    /// `/dev/shm`): the guest exports a file from `fs` with the `EXPORT_FD`
+    /// ioctl and the backend resolves it by `(fsid, handle)` when it needs the
+    /// pages the guest already mapped.
+    ///
+    /// Requires `CROSS_DOMAIN` in the GPU's capset mask and a host-backed
+    /// `FsDevice` (returns `ConfigurationError::InvalidArg` for a NullFs).
+    /// The table is created on the first call and shared with every filesystem
+    /// passed here, so several filesystems can export through one GPU.
+    #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+    pub fn share_cross_domain_fds(
+        &mut self,
+        fs: &mut FsDevice<'_>,
+    ) -> Result<(), ConfigurationError> {
+        if !self.backend_config.cross_domain_enabled() {
+            return Err(ConfigurationError::invalid_arg(
+                "capsets",
+                "cross-domain fd sharing needs CROSS_DOMAIN",
+            ));
         }
+        let table = self.export_table.as_ref().cloned().unwrap_or_default();
+        if fs
+            .inner
+            .lock()
+            .unwrap()
+            .set_export_table(table.clone())
+            .is_none()
+        {
+            return Err(ConfigurationError::invalid_arg(
+                "fs",
+                "null filesystems cannot export host file descriptors",
+            ));
+        }
+        if self.export_table.is_none() {
+            self.export_table = Some(table);
+        }
+        Ok(())
+    }
+
+    /// Use EGL for the host renderer. Defaults to off.
+    pub fn set_use_egl(&mut self, enable: bool) {
+        self.backend_config.set_use_egl(enable);
+    }
+
+    /// Use GLES for virglrenderer's host context.
+    /// For gfxstream, the GLES capset controls GLES support.
+    pub fn set_use_gles(&mut self, enable: bool) {
+        self.backend_config.set_use_gles(enable);
+    }
+
+    pub fn set_use_surfaceless(&mut self, enable: bool) {
+        self.backend_config.set_use_surfaceless(enable);
+    }
+
+    /// Use the virglrenderer render server. Venus always enables it.
+    pub fn set_render_server(&mut self, enable: bool) {
+        self.backend_config.set_render_server(enable);
+    }
+
+    /// Take ownership of a virglrenderer server descriptor and enable the server.
+    /// Pass `None` to clear the descriptor.
+    #[cfg(not(target_os = "windows"))]
+    pub fn set_render_server_fd(&mut self, fd: Option<OwnedFd>) {
+        self.backend_config.set_render_server_fd(fd);
     }
 
     pub fn set_shm_size(&mut self, bytes: u64) {
         self.shm_size = bytes as usize;
     }
 
+    /// Set or clear one host socket path. Setting a path requires `CROSS_DOMAIN`.
+    /// Pass `None` (`KRUN_PATH(NULL)` in C) to clear the path.
+    #[cfg(target_os = "linux")]
+    pub fn set_cross_domain_channel_path(
+        &mut self,
+        channel: CrossDomainChannel,
+        path: Option<&Path>,
+    ) -> Result<(), ConfigurationError> {
+        self.backend_config
+            .set_cross_domain_channel_path(channel, path.map(Path::to_path_buf))
+            .map_err(|_| {
+                ConfigurationError::invalid_arg("path", "cross-domain channels need CROSS_DOMAIN")
+            })
+    }
+
+    /// Discover one Wayland, X11, or PipeWire socket from the host environment.
+    /// Setting a path requires `CROSS_DOMAIN`.
+    #[cfg(target_os = "linux")]
+    pub fn set_cross_domain_channel_from_env(
+        &mut self,
+        channel: CrossDomainChannel,
+    ) -> Result<(), ConfigurationError> {
+        self.backend_config
+            .set_cross_domain_channel_from_env(channel)
+            .map_err(|error| match error {
+                GpuError::CrossDomainPathUnavailable => ConfigurationError::Internal(
+                    format!("{channel:?} host socket path not found in the environment").into(),
+                ),
+                _ => ConfigurationError::invalid_arg(
+                    "capsets",
+                    "cross-domain channels need CROSS_DOMAIN",
+                ),
+            })
+    }
+
+    /// Set or clear the DRM render node for virglrenderer EGL.
+    /// Setting a path requires a capset mask without `CROSS_DOMAIN`.
+    #[cfg(target_os = "linux")]
+    pub fn set_drm_render_node(&mut self, path: Option<&Path>) -> Result<(), ConfigurationError> {
+        self.backend_config
+            .set_drm_render_node(path.map(Path::to_path_buf))
+            .map_err(|error| match error {
+                GpuError::DrmRenderNodeUnsupported => ConfigurationError::invalid_arg(
+                    "path",
+                    "the in-tree rutabaga cannot take a DRM render node",
+                ),
+                _ => ConfigurationError::invalid_arg(
+                    "path",
+                    "a DRM render node cannot be combined with CROSS_DOMAIN",
+                ),
+            })
+    }
+
+    /// limina: further virglrenderer flags (`VIRGL_RENDERER_*` bits such as thread sync, async
+    /// fence callbacks and video), passed to the renderer as they are. The capsets still pick
+    /// virgl, venus and DRM, and the setters above add their own bits.
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    pub fn virglrenderer_flags(mut self, flags: u32) -> Self {
+        self.backend_config.set_virglrenderer_flags(flags);
+        self
+    }
+
     /// limina: run the virtio-gpu in software-2D-only mode — skip virglrenderer/rutabaga init
     /// (no host GL/Metal renderer) and serve only the 2D scanout path. The compatibility
     /// floor (tier-1) for GL-less hosts. When false, the device inits the renderer normally.
+    #[cfg_attr(feature = "ffi", ffier(skip))]
     pub fn software_2d(mut self, software_2d: bool) -> Self {
         self.software_2d = software_2d;
         self
@@ -2697,6 +2888,13 @@ impl GpuDevice {
         self.ext = Some((ext, arena_window));
         self
     }
+
+    /// limina: an empty capset mask is the software-2D device, which serves the 2D commands
+    /// itself, rather than a renderer that advertises nothing.
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    fn software_2d_only(&self) -> bool {
+        self.software_2d || self.backend_config.capset_mask() == 0
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -2712,7 +2910,7 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
             gpu_ext: self
                 .ext
                 .as_ref()
-                .filter(|_| !self.software_2d)
+                .filter(|_| !self.software_2d_only())
                 .map(|(_, arenas)| (EXT_DOORBELL_WINDOW, *arenas)),
             ..Default::default()
         }
@@ -2723,11 +2921,12 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
         self: Box<Self>,
         ctx: &mut AttachContext<'_, 'vmm>,
     ) -> Result<(), ConfigurationError> {
+        let software_2d = self.software_2d_only();
         let displays: Box<[DisplayInfo]> = self.backend.displays.into_boxed_slice();
 
         let mut gpu = devices::virtio::Gpu::new(
-            self.virgl_flags,
-            self.software_2d,
+            self.backend_config,
+            software_2d,
             displays,
             self.backend.inner,
             #[cfg(target_os = "macos")]
@@ -2769,6 +2968,11 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
                 doorbells_size: db_len,
                 timing,
             });
+        }
+
+        #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+        if let Some(table) = self.export_table {
+            inner.lock().unwrap().set_export_table(table);
         }
 
         // limina: capture the runtime display-resize handle before the device is moved into the
@@ -3204,6 +3408,80 @@ mod display_backend_tests {
     }
 }
 
+#[cfg(all(test, feature = "gpu"))]
+mod gpu_device_tests {
+    use super::{GpuCapset, GpuDevice};
+    use crate::api::error::ConfigurationError;
+
+    #[test]
+    fn an_empty_capset_mask_is_the_software_2d_device() {
+        assert!(
+            GpuDevice::new(GpuCapset::empty())
+                .unwrap()
+                .software_2d_only()
+        );
+    }
+
+    #[cfg(feature = "gpu-virglrenderer")]
+    #[test]
+    fn a_renderer_capset_keeps_the_renderer() {
+        let gpu = GpuDevice::new(GpuCapset::VIRGL | GpuCapset::VENUS).unwrap();
+        assert!(!gpu.software_2d_only());
+        assert!(gpu.software_2d(true).software_2d_only());
+    }
+
+    #[test]
+    fn gfxstream_capsets_are_not_built_in() {
+        assert!(matches!(
+            GpuDevice::new(GpuCapset::GFXSTREAM_VULKAN),
+            Err(ConfigurationError::InvalidArg(_))
+        ));
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "gpu",
+    target_os = "linux",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+mod gpu_cross_domain_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::{FsDevice, GpuCapset, GpuDevice};
+    use crate::api::error::ConfigurationError;
+
+    #[test]
+    fn share_cross_domain_fds_validates_capset_and_fs() {
+        let mut gpu = GpuDevice::new(GpuCapset::empty()).unwrap();
+        let mut fs = FsDevice::new("/dev/root", Path::new("/")).unwrap();
+        assert!(matches!(
+            gpu.share_cross_domain_fds(&mut fs),
+            Err(ConfigurationError::InvalidArg(_))
+        ));
+        assert!(gpu.export_table.is_none());
+
+        let mut gpu = GpuDevice::new(GpuCapset::CROSS_DOMAIN).unwrap();
+        let mut null_fs = FsDevice::new_null("null").unwrap();
+        assert!(matches!(
+            gpu.share_cross_domain_fds(&mut null_fs),
+            Err(ConfigurationError::InvalidArg(_))
+        ));
+        assert!(gpu.export_table.is_none());
+
+        let mut fs1 = FsDevice::new("fs1", Path::new("/")).unwrap();
+        let mut fs2 = FsDevice::new("fs2", Path::new("/")).unwrap();
+        gpu.share_cross_domain_fds(&mut fs1).unwrap();
+        let first_table = gpu.export_table.as_ref().unwrap().clone();
+        gpu.share_cross_domain_fds(&mut fs2).unwrap();
+        assert!(Arc::ptr_eq(
+            &first_table,
+            gpu.export_table.as_ref().unwrap()
+        ));
+    }
+}
+
 #[cfg(all(test, feature = "net", unix))]
 mod net_flags_tests {
     use super::{NetDevice, NetFlags};
@@ -3273,3 +3551,26 @@ mod net_flags_tests {
     }
 }
 
+#[cfg(all(test, feature = "gpu", unix))]
+mod gpu_tests {
+    use super::{GpuCapset, GpuDevice};
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn render_server_fd_replacement_closes_previous_fd() {
+        let (fd1, mut peer1) = UnixStream::pair().unwrap();
+        let (fd2, mut peer2) = UnixStream::pair().unwrap();
+
+        let mut gpu = GpuDevice::new(GpuCapset::empty()).unwrap();
+        gpu.set_render_server_fd(Some(OwnedFd::from(fd1)));
+        gpu.set_render_server_fd(Some(OwnedFd::from(fd2)));
+
+        let mut buf = [0u8; 1];
+        assert_eq!(peer1.read(&mut buf).unwrap(), 0);
+
+        gpu.set_render_server_fd(None);
+        assert_eq!(peer2.read(&mut buf).unwrap(), 0);
+    }
+}

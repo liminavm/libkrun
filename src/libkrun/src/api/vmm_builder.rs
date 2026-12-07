@@ -875,14 +875,13 @@ mod tests {
     fn duplicate_gpu_shm_is_rejected() {
         use std::path::Path;
 
-        use crate::api::{DisplayBackend, GpuDevice, MmioDeviceManager, VirglRendererFlags};
+        use crate::api::{DisplayBackend, GpuCapset, GpuDevice, MmioDeviceManager};
 
         let mut devices = MmioDeviceManager::new();
         for _ in 0..2 {
-            devices.add(GpuDevice::new(
-                VirglRendererFlags::empty(),
-                DisplayBackend::new_noop(),
-            ));
+            let mut gpu = GpuDevice::new(GpuCapset::empty()).unwrap();
+            gpu.set_display_backend(DisplayBackend::new_noop());
+            devices.add(gpu);
         }
 
         let mut builder = VmmBuilder::new();
