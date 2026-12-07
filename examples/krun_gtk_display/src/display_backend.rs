@@ -3,7 +3,7 @@ use gtk::{gdk::MemoryFormat, glib::Bytes};
 use krun_display::{
     DisplayBackend, DisplayBackendBasicFramebuffer, DisplayBackendDmabuf, DisplayBackendError,
     DisplayBackendNew, DisplayBasicFramebufferVtable, DisplayFeatures, DisplayVtable, DmabufExport,
-    MAX_DISPLAYS, Rect, ResourceFormat,
+    IntoDisplayBackend, MAX_DISPLAYS, Rect, ResourceFormat,
 };
 use log::error;
 use std::ffi::c_void;
@@ -357,8 +357,8 @@ impl DisplayBackendDmabuf for GtkDisplayBackend {
     }
 }
 
-impl GtkDisplayBackend {
-    pub fn into_display_backend(
+impl IntoDisplayBackend<PollableChannelSender<DisplayEvent>> for GtkDisplayBackend {
+    fn into_display_backend(
         userdata: Option<&PollableChannelSender<DisplayEvent>>,
     ) -> DisplayBackend<'_> {
         extern "C" fn create_fn(
