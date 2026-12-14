@@ -7,14 +7,15 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 #[cfg(windows)]
 use utils::windows::RawFd;
 
 use super::super::Queue as VirtQueue;
+use super::super::queue::DescriptorChain;
 use super::TsiFlags;
 use super::VsockError;
 use super::defs;
@@ -37,7 +38,7 @@ use crossbeam_channel::{Sender, unbounded};
 #[cfg(unix)]
 use nix::sys::socket::SockaddrStorage;
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
-use utils::eventfd::EventFd;
+use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use vm_memory::GuestMemoryMmap;
 
 use crate::virtio::InterruptTransport;
@@ -122,6 +123,38 @@ pub enum MuxerRx {
     },
 }
 
+/// Pop the next RX buffer. With EVENT_IDX the guest announces a refill only when its avail index
+/// passes the `avail_event` the device publishes, so a ring found empty publishes the device's
+/// position before giving up, and takes a buffer that raced the publish.
+pub(crate) fn pop_rx<'a>(
+    queue: &mut VirtQueue,
+    mem: &'a GuestMemoryMmap,
+) -> Option<DescriptorChain<'a>> {
+    queue
+        .pop(mem)
+        .or_else(|| match queue.enable_notification(mem) {
+            Ok(true) => queue.pop(mem),
+            _ => None,
+        })
+}
+
+/// Interrupt the guest for the RX buffers used since the last check, unless EVENT_IDX says it is
+/// not waiting for them yet.
+pub(crate) fn signal_rx(
+    queue: &Mutex<VirtQueue>,
+    mem: &GuestMemoryMmap,
+    interrupt: &InterruptTransport,
+) {
+    if queue
+        .lock()
+        .unwrap()
+        .needs_notification(mem)
+        .unwrap_or(true)
+    {
+        interrupt.signal_used_queue();
+    }
+}
+
 /// Deliver a packet to the guest, borrowing a free RX buffer when available
 /// and queueing it in the rxq otherwise. Returns whether the packet was
 /// delivered or queued; a full rxq means the packet is lost.
@@ -139,7 +172,7 @@ pub fn push_packet(
     let mut delivered = !packets.is_empty();
     for rx in packets {
         let mut queue = queue_mutex.lock().unwrap();
-        if let Some(head) = queue.pop(mem) {
+        if let Some(head) = pop_rx(&mut queue, mem) {
             match VsockPacket::from_rx_virtq_head(&head) {
                 Ok(mut pkt) => {
                     rx_to_pkt(cid, rx, &mut pkt);
@@ -189,6 +222,14 @@ pub struct VsockMuxer {
     rx_available_evt: EventFd,
     /// Optional cap on live proxies, guarding the VMM's file descriptors.
     proxy_limit: Option<usize>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    timesync: bool,
+    // Per-activation thread stop signals, so a device reset (suspend/resume) tears the current
+    // activation's threads down before the device is re-activated with a fresh queue — otherwise a
+    // stale timesync/muxer thread keeps writing into the recreated guest RX ring. Fire-and-forget:
+    // signalled in `deactivate`, each thread self-exits (see timesync/muxer_thread/reaper).
+    timesync_stop: Option<Arc<AtomicBool>>,
+    muxer_stop: Option<EventFd>,
 }
 
 impl VsockMuxer {
@@ -199,6 +240,7 @@ impl VsockMuxer {
         tsi_flags: TsiFlags,
         proxy_limit: Option<usize>,
         send_queue_budget: Option<usize>,
+        timesync: bool,
     ) -> super::Result<Self> {
         if let Some(map) = &mut unix_ipc_port_map {
             let needs_cwd = map
@@ -232,6 +274,9 @@ impl VsockMuxer {
             rx_available_evt: EventFd::new(utils::eventfd::EFD_NONBLOCK)
                 .map_err(VsockError::EventFd)?,
             proxy_limit,
+            timesync,
+            timesync_stop: None,
+            muxer_stop: None,
         })
     }
 
@@ -246,13 +291,25 @@ impl VsockMuxer {
         self.interrupt = Some(interrupt.clone());
 
         #[cfg(target_os = "macos")]
-        {
-            let timesync =
-                TimesyncThread::new(self.cid, mem.clone(), queue.clone(), interrupt.clone());
+        if self.timesync {
+            let stop = Arc::new(AtomicBool::new(false));
+            let timesync = TimesyncThread::new(
+                self.cid,
+                mem.clone(),
+                queue.clone(),
+                interrupt.clone(),
+                stop.clone(),
+            );
             timesync.run();
+            self.timesync_stop = Some(stop);
         }
 
         let (sender, receiver) = unbounded();
+
+        // Stop eventfd for the muxer thread: `deactivate` writes it to wake the thread out of its
+        // blocking epoll and exit. We keep the write end here; the thread registers the read fd.
+        let muxer_stop = EventFd::new(EFD_NONBLOCK).unwrap();
+        let stop_fd = muxer_stop.as_raw_fd();
 
         let thread = MuxerThread::new(
             self.cid,
@@ -265,12 +322,49 @@ impl VsockMuxer {
             sender.clone(),
             self.unix_ipc_port_map.clone().unwrap_or_default(),
             self.rx_available_evt.try_clone().unwrap(),
+            stop_fd,
         );
         thread.run();
+        self.muxer_stop = Some(muxer_stop);
 
         self.reaper_sender = Some(sender);
         let reaper = ReaperThread::new(receiver, self.proxy_map.clone());
         reaper.run();
+    }
+
+    /// Tear down the current activation's worker threads on a device reset (suspend/resume), before
+    /// the device is re-activated with a fresh queue. Without this, a stale timesync/muxer thread
+    /// from the previous activation keeps writing used-ring entries into the guest RX ring that the
+    /// resumed driver has recreated (freed + reallocated) → silent guest-memory corruption, plus a
+    /// leaked thread trio per suspend cycle.
+    ///
+    /// Fire-and-forget by design: this runs on the vCPU MMIO thread inside `set_device_status(0)`
+    /// while the guest is suspending, so it must not block on `join`. Each thread checks its stop
+    /// signal before any queue access and self-exits; because reset (status 0) precedes re-activate
+    /// (DRIVER_OK), the old threads are gone — or harmlessly winding down without touching the
+    /// queue — before the next activation spawns new ones.
+    pub(crate) fn deactivate(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(stop) = self.timesync_stop.take() {
+            stop.store(true, Ordering::Release);
+        }
+        // Wake the muxer thread but keep the eventfd ALIVE: the thread reads the fd asynchronously,
+        // so dropping it here could close the fd (and cancel the kqueue event) before the thread
+        // sees it. The next `activate` replaces `muxer_stop`, dropping this one only once the old
+        // thread has long since woken and exited.
+        if let Some(stop_evt) = &self.muxer_stop {
+            let _ = stop_evt.write(1);
+        }
+        // Dropping the muxer's sender + the exiting muxer thread's sender disconnects the reaper,
+        // which then stops instead of busy-looping.
+        self.reaper_sender = None;
+        // Drop stale host-side proxy state (open connections/listeners) so their fds don't leak
+        // across the cycle and a re-activate starts from a clean slate; likewise the pending RX.
+        self.proxy_map.write().unwrap().clear();
+        self.rxq.lock().unwrap().clear();
+        self.queue = None;
+        self.mem = None;
+        self.interrupt = None;
     }
 
     pub(crate) fn has_pending_rx(&self) -> bool {
@@ -374,9 +468,10 @@ impl VsockMuxer {
         }
 
         if update.signal_queue
-            && let Some(interrupt) = &self.interrupt
+            && let (Some(interrupt), Some(queue), Some(mem)) =
+                (&self.interrupt, &self.queue, &self.mem)
         {
-            interrupt.signal_used_queue();
+            signal_rx(queue, mem, interrupt);
         }
     }
 
@@ -1435,6 +1530,7 @@ mod stream_tests {
             TsiFlags::empty(),
             None,
             None,
+            true,
         )
         .unwrap();
         let mut listener = UnixAcceptorProxy::new(0, &path.0, host_port).unwrap();
@@ -1626,7 +1722,7 @@ mod stream_tests {
 
         for replace_listener in [false, true] {
             let mut muxer =
-                VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap();
+                VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None, true).unwrap();
             let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
             let queue = Arc::new(Mutex::new(VirtQueue::new(8)));
             let insert_listener = |request_id| {
@@ -1730,6 +1826,7 @@ mod stream_tests {
                 TsiFlags::empty(),
                 None,
                 None,
+                true,
             )
             .unwrap();
             let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
@@ -1902,7 +1999,7 @@ mod protected_path_tests {
                 tsi_wire::SERVICE_INET | tsi_wire::SERVICE_UNIX | tsi_wire::SERVICE_ICMP,
             ),
         ] {
-            let mut muxer = VsockMuxer::new(3, None, None, flags, None, None).unwrap();
+            let mut muxer = VsockMuxer::new(3, None, None, flags, None, None, true).unwrap();
             let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
             muxer.mem = Some(mem.clone());
             muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
@@ -1922,7 +2019,8 @@ mod protected_path_tests {
 
     #[test]
     fn unknown_oneway_control_has_no_reply() {
-        let mut muxer = VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap();
+        let mut muxer =
+            VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None, true).unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
         muxer.mem = Some(mem.clone());
         muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
@@ -1958,7 +2056,8 @@ mod protected_path_tests {
 
     #[test]
     fn create_reply_reports_emfile_when_proxy_limit_is_reached() {
-        let mut muxer = VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap();
+        let mut muxer =
+            VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None, true).unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
         muxer.mem = Some(mem.clone());
         muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
@@ -1985,6 +2084,7 @@ mod protected_path_tests {
             TsiFlags::empty(),
             Some(0),
             None,
+            true,
         )
         .unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
@@ -2030,6 +2130,7 @@ mod protected_path_tests {
             TsiFlags::empty(),
             None,
             None,
+            true,
         )
         .unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
@@ -2089,6 +2190,7 @@ mod protected_path_tests {
             TsiFlags::HIJACK_UNIX,
             None,
             None,
+            true,
         )
         .unwrap();
         let addr = guest_unix_addr(b"/run/krun-init.sock\0suffix");
@@ -2115,6 +2217,7 @@ mod protected_path_tests {
             TsiFlags::empty(),
             None,
             None,
+            true,
         )
         .unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
@@ -2180,6 +2283,7 @@ mod protected_path_tests {
             TsiFlags::HIJACK_UNIX,
             None,
             None,
+            true,
         )
         .unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
@@ -2282,6 +2386,7 @@ mod protected_path_tests {
             TsiFlags::HIJACK_UNIX,
             None,
             None,
+            true,
         )
         .unwrap();
         std::env::set_current_dir(std::env::temp_dir()).unwrap();
@@ -2363,7 +2468,7 @@ mod protected_path_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let mut muxer =
-                VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap();
+                VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None, true).unwrap();
             let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
             muxer.mem = Some(mem.clone());
             muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
@@ -2415,5 +2520,187 @@ mod protected_path_tests {
             rx.recv_timeout(Duration::from_secs(10))
                 .expect("request handler deadlocked on the proxy map lock")
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::legacy::DummyIrqChip;
+    use vm_memory::GuestAddress;
+
+    fn activated_muxer(timesync: bool) -> VsockMuxer {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "vsock-test".to_string()).unwrap();
+        let queue = Arc::new(Mutex::new(VirtQueue::new(16)));
+        let mut muxer =
+            VsockMuxer::new(3, None, None, TsiFlags::empty(), None, None, timesync).unwrap();
+        muxer.activate(mem, queue, interrupt);
+        muxer
+    }
+
+    #[test]
+    fn a_reset_keeps_the_configured_send_queue_budget() {
+        let mut muxer =
+            VsockMuxer::new(3, None, None, TsiFlags::empty(), None, Some(4096), false).unwrap();
+        muxer.deactivate();
+        let budget = muxer
+            .rxq
+            .lock()
+            .unwrap()
+            .send_budget
+            .load(Ordering::Relaxed);
+        assert_eq!(budget, 4096);
+    }
+
+    /// The muxer threads of consecutive activations share one epoll, and the previous
+    /// activation's stop eventfd stays readable until `activate` replaces it — after the new
+    /// thread is already waiting. The new thread must not take that signal for its own.
+    #[test]
+    fn a_previous_activations_stop_signal_does_not_stop_the_new_muxer_thread() {
+        let mut muxer = activated_muxer(false);
+        muxer.deactivate();
+        assert!(
+            muxer.muxer_stop.is_some(),
+            "the old stop eventfd is still alive"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "vsock-test".to_string()).unwrap();
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let stop = EventFd::new(EFD_NONBLOCK).unwrap();
+        MuxerThread::new(
+            muxer.cid,
+            muxer.epoll.clone(),
+            muxer.rxq.clone(),
+            muxer.proxy_map.clone(),
+            mem,
+            Arc::new(Mutex::new(VirtQueue::new(16))),
+            interrupt,
+            sender,
+            HashMap::new(),
+            muxer.rx_available_evt.try_clone().unwrap(),
+            stop.as_raw_fd(),
+        )
+        .run();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // A live muxer thread drains the rx-available eventfd.
+        muxer.notify_rx_available();
+        let fd = muxer.rx_available_evt.as_raw_fd();
+        let drained = (0..2000).any(|_| {
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut pollfd, 1, 0) } == 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            false
+        });
+        let _ = stop.write(1);
+        assert!(
+            drained,
+            "the new muxer thread exited on the old stop signal"
+        );
+    }
+
+    #[test]
+    fn timesync_disabled_spawns_no_timesync_thread() {
+        let mut muxer = activated_muxer(false);
+        assert!(muxer.timesync_stop.is_none());
+        muxer.deactivate();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn timesync_enabled_spawns_the_timesync_thread() {
+        let mut muxer = activated_muxer(true);
+        assert!(muxer.timesync_stop.is_some());
+        muxer.deactivate();
+    }
+
+    const EMFILE_CHILD: &str = "KRUN_VSOCK_EMFILE_CHILD";
+    const IPC_PORT: u32 = 1025;
+    const GUEST_PORT: u32 = 50000;
+
+    /// Exhausting descriptors would starve every other test in this process, so the scenario
+    /// runs in a child: this same test binary, re-run on just this test.
+    #[test]
+    fn a_connection_whose_proxy_socket_cannot_be_created_is_reset() {
+        if std::env::var_os(EMFILE_CHILD).is_some() {
+            connect_with_no_descriptors_left();
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "virtio::vsock::muxer::tests::a_connection_whose_proxy_socket_cannot_be_created_is_reset",
+                "--test-threads=1",
+            ])
+            .env(EMFILE_CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "child: {status}");
+    }
+
+    fn connect_with_no_descriptors_left() {
+        use super::super::packet::VSOCK_PKT_HDR_SIZE;
+        use crate::virtio::queue::tests::VirtQueue as GuestQueue;
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let tx = GuestQueue::new(GuestAddress(0), &mem, 16);
+        let rx = GuestQueue::new(GuestAddress(0x1000), &mem, 16);
+        tx.dtable[0].set(0x2000, VSOCK_PKT_HDR_SIZE as u32, 0, 0);
+        tx.avail.ring[0].set(0);
+        tx.avail.idx.set(1);
+        let mut txq = tx.create_queue();
+        let head = txq.pop(&mem).unwrap();
+        let mut pkt = VsockPacket::from_tx_virtq_head(&head).unwrap();
+        pkt.set_op(uapi::VSOCK_OP_REQUEST)
+            .set_src_port(GUEST_PORT)
+            .set_dst_port(IPC_PORT)
+            .set_dst_cid(uapi::VSOCK_HOST_CID);
+
+        let ipc = HashMap::from([(
+            IPC_PORT,
+            (PathBuf::from("/nonexistent/krun-vsock-test.sock"), false),
+        )]);
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "vsock-test".to_string()).unwrap();
+        let mut muxer =
+            VsockMuxer::new(3, None, Some(ipc), TsiFlags::empty(), None, None, false).unwrap();
+        muxer.activate(
+            mem.clone(),
+            Arc::new(Mutex::new(rx.create_queue())),
+            interrupt,
+        );
+
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        limit.rlim_cur = 64;
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        while unsafe { libc::dup(2) } >= 0 {}
+
+        muxer.process_op_request(&pkt);
+
+        assert!(matches!(
+            muxer.rxq.lock().unwrap().pop(),
+            Some(MuxerRx::Reset {
+                local_port: IPC_PORT,
+                peer_port: GUEST_PORT,
+            })
+        ));
     }
 }

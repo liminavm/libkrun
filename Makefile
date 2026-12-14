@@ -62,9 +62,6 @@ endif
 ifeq ($(VIRGLRENDERER),1)
     FEATURE_FLAGS += --features gpu-virglrenderer
 endif
-ifeq ($(GFXSTREAM),1)
-    FEATURE_FLAGS += --features gpu-gfxstream
-endif
 ifeq ($(INPUT),1)
     FEATURE_FLAGS += --features input
 endif

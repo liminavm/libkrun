@@ -114,13 +114,17 @@ impl<'a> TestWorker<'a> {
             interrupt: InterruptTransport::from_handler(interrupts.clone()),
             mem: mem.clone(),
             backend: Box::new(ScriptedBackend(backend.clone())),
+            stop_fd: EventFd::new(EFD_NONBLOCK).unwrap(),
             rx_frame_buf: [0; MAX_BUFFER_SIZE],
             rx_frame_buf_len: 0,
             rx_has_deferred_frame: false,
+            rx_data_valid: false,
             tx_iovec: Vec::new(),
             tx_frame_buf: [0; MAX_BUFFER_SIZE],
             tx_frame_len: 0,
             tx_has_deferred_frame: false,
+            lost: None,
+            dump_gate: Arc::default(),
         };
         Self {
             worker,

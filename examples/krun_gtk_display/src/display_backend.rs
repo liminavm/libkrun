@@ -534,6 +534,14 @@ impl IntoDisplayBackend<PollableChannelSender<DisplayEvent>> for GtkDisplayBacke
                     configure_scanout_dmabuf: None,
                     #[cfg(not(target_os = "linux"))]
                     present_dmabuf: None,
+                    set_cursor: None,
+                    move_cursor: None,
+                    present_surface: None,
+                    release_surface: None,
+                    guest_driver_ready: None,
+                    republish_surface: None,
+                    scanout_held: None,
+                    frame_resource: None,
                 },
             },
         }
