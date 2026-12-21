@@ -69,7 +69,8 @@ pub enum FaultOutcome {
     /// heal race: another vCPU healed the range between this vCPU's fault and our lookup, so
     /// the mapping exists again — re-run without advancing the PC and the access succeeds.
     /// Falling through instead would MMIO-decode a RAM access and silently swallow the
-    /// guest's load/store. A per-PA cap turns a genuine bookkeeping hole into [`Fatal`].
+    /// guest's load/store. A per-vCPU, per-page cap ([`StrayGuard`]) turns a genuine
+    /// bookkeeping hole into [`Fatal`].
     Retry,
     /// Not a released-RAM fault (outside guest RAM, or not a translation fault) — fall
     /// through to the caller's existing handling.
@@ -77,6 +78,26 @@ pub enum FaultOutcome {
     /// The range was released but could not be re-mapped (or the same PA keeps stray-faulting
     /// past the cap); resuming the guest would livelock or corrupt. The VM must stop.
     Fatal,
+}
+
+/// One vCPU's consecutive-stray count: the page it last stray-faulted on, and how many times in
+/// a row. A heal-race stray resolves on retry, so a vCPU that keeps faulting on the same page has
+/// hit a genuine hole. Each vCPU keeps its own: with one count for the VM, another vCPU's strays
+/// or heals reset it, and two vCPUs stuck on two holes would spin forever without reaching the
+/// cap.
+#[derive(Debug)]
+pub struct StrayGuard {
+    page: u64,
+    count: u32,
+}
+
+impl Default for StrayGuard {
+    fn default() -> Self {
+        Self {
+            page: u64::MAX,
+            count: 0,
+        }
+    }
 }
 
 struct RamRegion {
@@ -183,10 +204,6 @@ pub struct ReleasedRam<S: Stage2 = Hvf> {
     released_bytes: AtomicU64,
     remapped_bytes: AtomicU64,
     stray_faults: AtomicU64,
-    /// Consecutive-stray livelock guard: (page, consecutive count) of the last stray PA.
-    /// A heal-race stray resolves on retry, so consecutive repeats of the SAME page mean a
-    /// genuine hole in the bookkeeping — cap and stop instead of spinning.
-    last_stray: Mutex<(u64, u32)>,
     /// Which release paths zero the range before marking it REUSABLE (see [`ZeroOnRelease`]).
     zero_on_release: ZeroOnRelease,
     /// The regions as host-VA ranges, leaked so the sweep fault handler (a signal handler,
@@ -276,7 +293,6 @@ impl<S: Stage2> ReleasedRam<S> {
             released_bytes: AtomicU64::new(0),
             remapped_bytes: AtomicU64::new(0),
             stray_faults: AtomicU64::new(0),
-            last_stray: Mutex::new((u64::MAX, 0)),
             zero_on_release,
             handler_regions,
             sweeps: AtomicU64::new(0),
@@ -468,8 +484,8 @@ impl<S: Stage2> ReleasedRam<S> {
     }
 
     /// Heal a stage-2 fault at `pa` (data or instruction abort with translation-fault
-    /// `xfsc`). See [`FaultOutcome`].
-    pub fn handle_fault(&self, pa: u64, xfsc: u64) -> FaultOutcome {
+    /// `xfsc`) taken by the vCPU that owns `guard`. See [`FaultOutcome`].
+    pub fn handle_fault(&self, pa: u64, xfsc: u64, guard: &mut StrayGuard) -> FaultOutcome {
         if !(XFSC_TRANSLATION_L0..=XFSC_TRANSLATION_L3).contains(&xfsc) {
             return FaultOutcome::NotHandled;
         }
@@ -484,21 +500,20 @@ impl<S: Stage2> ReleasedRam<S> {
             // (we block on the released lock while its REUSE+remap completes), so the
             // mapping exists again and a retry succeeds. Retrying is the ONLY safe answer:
             // falling through would MMIO-decode a RAM access and swallow the guest's
-            // load/store. Consecutive repeats of the same page mean the mapping is really
-            // gone with no bookkeeping — cap and stop before the guest spins forever.
+            // load/store. Consecutive repeats of the same page on one vCPU mean the mapping is
+            // really gone with no bookkeeping — cap and stop before the guest spins forever.
             let strays = self.stray_faults.fetch_add(1, Ordering::Relaxed) + 1;
             let page = pa & !(host_page_size() - 1);
-            let mut last = self.last_stray.lock().unwrap();
-            *last = if last.0 == page {
-                (page, last.1 + 1)
+            if guard.page == page {
+                guard.count += 1;
             } else {
-                (page, 1)
-            };
-            if last.1 > STRAY_RETRY_CAP {
+                *guard = StrayGuard { page, count: 1 };
+            }
+            if guard.count > STRAY_RETRY_CAP {
                 error!(
                     "released-ram: page {page:#x} stray-faulted {} times consecutively — a \
                      stage-2 hole outside the released set; stopping the VM",
-                    last.1
+                    guard.count
                 );
                 return FaultOutcome::Fatal;
             }
@@ -510,8 +525,8 @@ impl<S: Stage2> ReleasedRam<S> {
             }
             return FaultOutcome::Retry;
         }
-        // A covered fault resets the consecutive-stray guard: the vCPU is making progress.
-        *self.last_stray.lock().unwrap() = (u64::MAX, 0);
+        // A covered fault resets this vCPU's guard: it is making progress.
+        *guard = StrayGuard::default();
 
         let aligned = pa & !(self.chunk - 1);
         let window_start = aligned.max(region.gpa);
@@ -1026,8 +1041,8 @@ fn contains_point(map: &BTreeMap<u64, u64>, p: u64) -> bool {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::{
-        FaultOutcome, ReleasedRam, STRAY_RETRY_CAP, contains_point, insert_range, live_complement,
-        remove_overlaps,
+        FaultOutcome, ReleasedRam, STRAY_RETRY_CAP, StrayGuard, contains_point, insert_range,
+        live_complement, remove_overlaps,
     };
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -1045,37 +1060,59 @@ mod tests {
     fn stray_faults_retry_then_cap() {
         let rr = ReleasedRam::new(vec![(0x8000_0000, 0x1_0000_0000, 1 << 20)]);
         let xfsc = 0b000101; // translation fault, level 1
+        let mut vcpu = StrayGuard::default();
 
         for _ in 0..STRAY_RETRY_CAP {
             assert!(matches!(
-                rr.handle_fault(0x8000_4000, xfsc),
+                rr.handle_fault(0x8000_4000, xfsc, &mut vcpu),
                 FaultOutcome::Retry
             ));
         }
         assert!(matches!(
-            rr.handle_fault(0x8000_4000, xfsc),
+            rr.handle_fault(0x8000_4000, xfsc, &mut vcpu),
             FaultOutcome::Fatal
         ));
 
         // A different page resets the consecutive guard, and the original page starts over.
         assert!(matches!(
-            rr.handle_fault(0x8000_8000, xfsc),
+            rr.handle_fault(0x8000_8000, xfsc, &mut vcpu),
             FaultOutcome::Retry
         ));
         assert!(matches!(
-            rr.handle_fault(0x8000_4000, xfsc),
+            rr.handle_fault(0x8000_4000, xfsc, &mut vcpu),
             FaultOutcome::Retry
         ));
 
         // Outside guest RAM and non-translation faults keep falling through.
         assert!(matches!(
-            rr.handle_fault(0x1000_0000, xfsc),
+            rr.handle_fault(0x1000_0000, xfsc, &mut vcpu),
             FaultOutcome::NotHandled
         ));
         assert!(matches!(
-            rr.handle_fault(0x8000_4000, 0b001001),
+            rr.handle_fault(0x8000_4000, 0b001001, &mut vcpu),
             FaultOutcome::NotHandled
         ));
+    }
+
+    /// Two vCPUs stuck on two different holes still reach the cap: one vCPU's strays on its
+    /// own page must not reset the other's count.
+    #[test]
+    fn interleaved_holes_on_two_vcpus_reach_the_cap() {
+        let rr = ReleasedRam::new(vec![(0x8000_0000, 0x1_0000_0000, 1 << 20)]);
+        let xfsc = 0b000101;
+        let (mut a, mut b) = (StrayGuard::default(), StrayGuard::default());
+        let fatal = (0..=2 * STRAY_RETRY_CAP).any(|i| {
+            let outcome = if i % 2 == 0 {
+                rr.handle_fault(0x8000_4000, xfsc, &mut a)
+            } else {
+                rr.handle_fault(0x8000_8000, xfsc, &mut b)
+            };
+            matches!(outcome, FaultOutcome::Fatal)
+        });
+        assert!(
+            fatal,
+            "two vCPUs spinning on two holes never stopped the VM"
+        );
     }
 
     fn set(ranges: &[(u64, u64)]) -> BTreeMap<u64, u64> {
@@ -1359,7 +1396,9 @@ mod tests {
 /// by a heal of the window the model computes.
 #[cfg(all(test, not(loom)))]
 mod every_sequence {
-    use super::{FaultOutcome, ReleasedRam, Stage2, ZeroOnRelease, contains_point, hv_return_t};
+    use super::{
+        FaultOutcome, ReleasedRam, Stage2, StrayGuard, ZeroOnRelease, contains_point, hv_return_t,
+    };
     use crate::bindings::{HV_ERROR, HV_SUCCESS};
     use crate::guest_ram::BlockLayout;
     use crate::host_page_size;
@@ -1630,7 +1669,8 @@ mod every_sequence {
                     return Ok(());
                 }
                 let want = if e.released[p] { e.heal(p) } else { "Retry" };
-                let got = outcome(rr.handle_fault(gpa(p), TRANSLATION_FAULT));
+                let got =
+                    outcome(rr.handle_fault(gpa(p), TRANSLATION_FAULT, &mut StrayGuard::default()));
                 (got.to_string(), want.to_string())
             }
             Op::Fault(p) => {
@@ -1639,7 +1679,8 @@ mod every_sequence {
                     Some(_) if e.released[p] => e.heal(p),
                     Some(_) => "Retry",
                 };
-                let got = outcome(rr.handle_fault(gpa(p), TRANSLATION_FAULT));
+                let got =
+                    outcome(rr.handle_fault(gpa(p), TRANSLATION_FAULT, &mut StrayGuard::default()));
                 (got.to_string(), want.to_string())
             }
             Op::Unplug(f, n) => {
@@ -1830,7 +1871,9 @@ mod every_sequence {
 /// guest could reach it or mapped while still reusable, and every vCPU access must have landed.
 #[cfg(all(test, loom))]
 mod loom_model {
-    use super::{FaultOutcome, ReleasedRam, Stage2, ZeroOnRelease, contains_point, hv_return_t};
+    use super::{
+        FaultOutcome, ReleasedRam, Stage2, StrayGuard, ZeroOnRelease, contains_point, hv_return_t,
+    };
     use crate::bindings::{HV_ERROR, HV_SUCCESS};
     use crate::host_page_size;
     use loom::sync::{Arc, Mutex};
@@ -1934,11 +1977,12 @@ mod loom_model {
     /// A vCPU touching page `p`: the access lands once the page is mapped, and a fault on the
     /// way there must heal or retry, never anything else.
     fn touch(rr: &ReleasedRam<Model>, p: usize) {
+        let mut vcpu = StrayGuard::default();
         for _ in 0..ATTEMPTS {
             if !rr.stage2.0.lock().unwrap().unmapped[p] {
                 return;
             }
-            match rr.handle_fault(GPA + p as u64 * page(), TRANSLATION_FAULT) {
+            match rr.handle_fault(GPA + p as u64 * page(), TRANSLATION_FAULT, &mut vcpu) {
                 FaultOutcome::Healed | FaultOutcome::Retry => {}
                 FaultOutcome::NotHandled => panic!("a fault on page {p} was not handled"),
                 FaultOutcome::Fatal => panic!("a fault on page {p} stopped the VM"),
