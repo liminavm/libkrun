@@ -22,6 +22,7 @@ use super::protocol::{
     GpuCommand, GpuResponse, VirtioGpuResult, virtio_gpu_ctrl_hdr, virtio_gpu_mem_entry,
 };
 use super::virtio_gpu::{GpuBackendConfig, VirtioGpu};
+use crate::display::DisplayInfo;
 use crate::virtio::fs::ExportTable;
 use crate::virtio::gpu::protocol::{VIRTIO_GPU_FLAG_FENCE, VIRTIO_GPU_FLAG_INFO_RING_IDX};
 use crate::virtio::gpu::virtio_gpu::VirtioGpuRing;
@@ -29,7 +30,7 @@ use crate::virtio::{DeviceShm, InterruptTransport};
 use krun_display::DisplayBackend;
 use krun_display::Rect;
 
-pub struct Worker<F> {
+pub struct Worker {
     control_evt: EventFd,
     control_queue: Arc<Mutex<VirtQueue>>,
     mem: GuestMemoryMmap,
@@ -38,11 +39,11 @@ pub struct Worker<F> {
     #[cfg(target_os = "macos")]
     map_sender: Sender<WorkerMessage>,
     export_table: Option<ExportTable>,
-    num_scanouts: u32,
-    display_backend: F,
+    displays: Box<[DisplayInfo]>,
+    display_backend: DisplayBackend<'static>,
 }
 
-impl<F: DisplayBackend + 'static> Worker<F> {
+impl Worker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         control_q: DeviceQueue,
@@ -51,8 +52,8 @@ impl<F: DisplayBackend + 'static> Worker<F> {
         shm_region: DeviceShm,
         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
         export_table: Option<ExportTable>,
-        num_scanouts: u32,
-        display_backend: F,
+        displays: Box<[DisplayInfo]>,
+        display_backend: DisplayBackend<'static>,
     ) -> Self {
         // Clone the eventfd so we have our own file description, then set it to blocking mode.
         let control_evt = control_q.event.try_clone().unwrap();
@@ -71,7 +72,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
             #[cfg(target_os = "macos")]
             map_sender,
             export_table,
-            num_scanouts,
+            displays,
             display_backend,
         }
     }
@@ -92,8 +93,8 @@ impl<F: DisplayBackend + 'static> Worker<F> {
             #[cfg(target_os = "macos")]
             self.map_sender.clone(),
             self.export_table.take(),
-            self.num_scanouts,
-            &mut self.display_backend,
+            self.displays.clone(),
+            self.display_backend,
         );
 
         loop {
@@ -111,7 +112,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
 
     fn process_gpu_command(
         &mut self,
-        virtio_gpu: &mut VirtioGpu<F::Context>,
+        virtio_gpu: &mut VirtioGpu,
         mem: &GuestMemoryMmap,
         hdr: virtio_gpu_ctrl_hdr,
         cmd: GpuCommand,
@@ -350,7 +351,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
 
     fn process_queue(
         &mut self,
-        virtio_gpu: &mut VirtioGpu<F::Context>,
+        virtio_gpu: &mut VirtioGpu,
         control_queue: &Arc<Mutex<VirtQueue>>,
     ) -> bool {
         let mut used_any = false;

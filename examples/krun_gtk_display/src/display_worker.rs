@@ -1,9 +1,10 @@
 use super::scanout_paintable::ScanoutPaintable;
 use crate::{Axis, DisplayEvent, DisplayInputOptions, TouchArea, TouchScreenOptions};
-use krun::Rect;
+use krun_display::DisplayBackendError;
 #[cfg(target_os = "linux")]
-use krun::{DisplayBackendError, DmabufInfo};
-use krun::{InputEvent, InputEventType};
+use krun_display::DmabufExport;
+use krun_display::Rect;
+use krun_input::{InputEvent, InputEventType};
 use log::{debug, trace, warn};
 use std::cell::RefCell;
 #[cfg(target_os = "linux")]
@@ -13,8 +14,6 @@ use std::iter;
 #[cfg(target_os = "linux")]
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
-#[cfg(target_os = "linux")]
-use std::os::fd::{OwnedFd, RawFd};
 use std::rc::Rc;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
@@ -41,17 +40,15 @@ use gtk::{
     graphene::Point,
     prelude::*,
 };
+use krun_display::MAX_DISPLAYS;
 
 type EventSender = PollableChannelSender<InputEvent>;
-
-/// Matches `VIRTIO_GPU_MAX_SCANOUTS`, the most scanouts a guest can ask for.
-const MAX_DISPLAYS: usize = 16;
 
 #[derive(Debug)]
 struct FingerState {
     seq: Option<EventSequence>,
     tracking_id: Option<u16>,
-    pos: Option<(i32, i32)>,
+    pos: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Default)]
@@ -110,7 +107,7 @@ enum TouchState {
 
 struct TouchEventSequencedSender {
     fingers: FingerTracker,
-    synced_finger_zero_pos: (i32, i32),
+    synced_finger_zero_pos: (u32, u32),
     last_tracking_id: u16,
     active_finger_idx: u16,
     options: TouchScreenOptions,
@@ -202,13 +199,13 @@ impl TouchEventSequencedSender {
                 },
         }: TouchArea,
         (x, y): (f64, f64),
-    ) -> (i32, i32) {
-        let mapped_x = x * (f64::from(max_x) - f64::from(min_x)) + f64::from(min_x);
-        let mapped_y = y * (f64::from(max_y) - f64::from(min_y)) + f64::from(min_y);
+    ) -> (u32, u32) {
+        let mapped_x = (x * (max_x - min_x) as f64) + min_x as f64;
+        let mapped_y = (y * (max_y - min_y) as f64) + min_y as f64;
 
         // Clamp the coordinates to be sure they cannot be  slightly out of bounds due to rounding
-        let mapped_x = (mapped_x.round() as i32).clamp(min_x, max_x);
-        let mapped_y = (mapped_y.round() as i32).clamp(min_y, max_y);
+        let mapped_x = (mapped_x.round() as u32).clamp(min_x, max_x);
+        let mapped_y = (mapped_y.round() as u32).clamp(min_y, max_y);
         (mapped_x, mapped_y)
     }
 
@@ -238,7 +235,7 @@ impl TouchEventSequencedSender {
                 self.queue.push(InputEvent {
                     type_: InputEventType::Abs as u16,
                     code: ABS_MT_SLOT,
-                    value: i32::from(finger_idx),
+                    value: finger_idx as u32,
                 });
                 self.active_finger_idx = finger_idx;
             }
@@ -249,7 +246,7 @@ impl TouchEventSequencedSender {
                 self.queue.push(InputEvent {
                     type_: InputEventType::Abs as u16,
                     code: ABS_MT_TRACKING_ID,
-                    value: i32::from(self.last_tracking_id),
+                    value: self.last_tracking_id as u32,
                 });
             }
 
@@ -291,7 +288,7 @@ impl TouchEventSequencedSender {
                     self.queue.push(InputEvent {
                         type_: InputEventType::Abs as u16,
                         code: ABS_MT_TRACKING_ID,
-                        value: -1,
+                        value: u32::MAX,
                     });
                 }
 
@@ -697,38 +694,42 @@ fn build_overlay(window: &Window) -> Overlay {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Debug)]
-struct DmabufInner {
-    fd: OwnedFd,
-    info: DmabufInfo,
-}
+struct DmabufInner(DmabufExport);
 
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone)]
-pub struct SharedDmabuf(Arc<DmabufInner>);
-
-#[cfg(target_os = "linux")]
-impl SharedDmabuf {
-    pub fn new(fds: [Option<OwnedFd>; 4], info: DmabufInfo) -> Result<Self, DisplayBackendError> {
-        let [Some(fd), None, None, None] = fds else {
-            return Err(DisplayBackendError::InvalidParam);
-        };
-        Ok(Self(Arc::new(DmabufInner { fd, info })))
+impl Drop for DmabufInner {
+    fn drop(&mut self) {
+        for &fd in self.0.dmabuf_fds.iter().take(self.0.n_planes as usize) {
+            unsafe { libc::close(fd) };
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-impl AsRawFd for SharedDmabuf {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0.fd.as_raw_fd()
+#[derive(Clone)]
+pub struct SharedDmabuf(Arc<DmabufInner>);
+
+#[cfg(target_os = "linux")]
+impl SharedDmabuf {
+    fn new(dmabuf_export: DmabufExport) -> Result<Self, DisplayBackendError> {
+        for &fd in dmabuf_export
+            .dmabuf_fds
+            .iter()
+            .take(dmabuf_export.n_planes as usize)
+        {
+            if fd < 0 {
+                return Err(DisplayBackendError::InvalidParam);
+            }
+        }
+        Ok(Self(Arc::new(DmabufInner(dmabuf_export))))
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Deref for SharedDmabuf {
-    type Target = DmabufInfo;
+    type Target = DmabufExport;
     fn deref(&self) -> &Self::Target {
-        &self.0.info
+        &self.0.0
     }
 }
 
@@ -820,11 +821,17 @@ impl DisplayWorker {
                     }
                 }
                 #[cfg(target_os = "linux")]
-                DisplayEvent::ImportDmabuf { dmabuf_id, dmabuf } => {
-                    self.imported_dmabufs.borrow_mut().insert(dmabuf_id, dmabuf);
+                DisplayEvent::ImportDmabuf {
+                    dmabuf_id,
+                    dmabuf_export,
+                } => {
+                    self.imported_dmabufs.borrow_mut().insert(
+                        dmabuf_id,
+                        SharedDmabuf::new(dmabuf_export).expect("invalid DMABUF FD"),
+                    );
                 }
                 #[cfg(target_os = "linux")]
-                DisplayEvent::ReleaseDmabuf { dmabuf_id } => {
+                DisplayEvent::UnrefDmabuf { dmabuf_id } => {
                     self.imported_dmabufs.borrow_mut().remove(&dmabuf_id);
                 }
                 #[cfg(target_os = "linux")]
@@ -930,7 +937,7 @@ impl DisplayWorker {
     }
 
     /// Run a GTK application in the current thread handling the krun_gtk_display events send over the channel.
-    /// The display context sends these events from the GPU thread.
+    /// The events are produces by the `DisplayBackend` which is hooked up into libkrun.
     pub fn run(
         app_name: String,
         rx: PollableChannelReciever<DisplayEvent>,
@@ -960,50 +967,5 @@ impl DisplayWorker {
             });
         });
         app.run_with_args::<&str>(&[]);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Axis, TouchArea, TouchEventSequencedSender};
-
-    #[test]
-    fn maps_signed_touchscreen_coordinates() {
-        let area = TouchArea {
-            x: Axis {
-                min: -100,
-                max: 100,
-                ..Default::default()
-            },
-            y: Axis {
-                min: -200,
-                max: -100,
-                ..Default::default()
-            },
-        };
-
-        assert_eq!(
-            TouchEventSequencedSender::map_position(area, (0.25, 0.75)),
-            (-50, -125)
-        );
-        assert_eq!(
-            TouchEventSequencedSender::map_position(area, (-0.01, 1.01)),
-            (-100, -100)
-        );
-    }
-
-    #[test]
-    fn maps_full_signed_axis_range() {
-        let axis = Axis {
-            min: i32::MIN,
-            max: i32::MAX,
-            ..Default::default()
-        };
-        let area = TouchArea { x: axis, y: axis };
-
-        assert_eq!(
-            TouchEventSequencedSender::map_position(area, (0.0, 1.0)),
-            (i32::MIN, i32::MAX)
-        );
     }
 }

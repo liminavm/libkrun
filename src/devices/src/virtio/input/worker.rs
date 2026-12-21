@@ -2,7 +2,6 @@ use log::{debug, error};
 use std::io;
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use utils::eventfd::EventFd;
@@ -12,7 +11,7 @@ use vm_memory::{ByteValued, GuestMemoryMmap};
 use super::super::DeviceQueue;
 use crate::virtio::InterruptTransport;
 use crate::virtio::descriptor_utils::{Reader, Writer};
-use krun_input::{InputBackend, InputEventSource};
+use krun_input::{InputEventProviderBackend, InputEventProviderInstance, InputEventsImpl};
 
 // Create a wrapper type to work around orphan rules
 #[repr(C)]
@@ -25,16 +24,12 @@ struct VirtioInputEvent {
 
 unsafe impl ByteValued for VirtioInputEvent {}
 
-const EVENTQ: u64 = 1;
-const STATUSQ: u64 = 2;
-const EVENTQ_USER: u64 = 3;
-const QUIT: u64 = 4;
-
 pub struct InputWorker {
     event_q: DeviceQueue,  // Device -> Guest events
     status_q: DeviceQueue, // Guest -> Device events
     interrupt: InterruptTransport,
     mem: GuestMemoryMmap,
+    backend_wrapper: InputEventProviderBackend<'static>,
     stop_fd: EventFd,
 }
 
@@ -44,6 +39,7 @@ impl InputWorker {
         status_q: DeviceQueue,
         interrupt: InterruptTransport,
         mem: GuestMemoryMmap,
+        backend: InputEventProviderBackend<'static>,
         stop_fd: EventFd,
     ) -> Self {
         Self {
@@ -51,62 +47,74 @@ impl InputWorker {
             status_q,
             interrupt,
             mem,
+            backend_wrapper: backend,
             stop_fd,
         }
     }
 
-    pub fn run<B: InputBackend + 'static>(mut self, backend: &mut Option<B>) -> JoinHandle<()> {
-        let (tx, rx) = mpsc::sync_channel(0);
-        let mut owner = backend.take().unwrap();
-        let worker = thread::Builder::new()
+    pub fn run(self) -> JoinHandle<()> {
+        thread::Builder::new()
             .name("input worker".into())
-            .spawn(move || {
-                let source = owner.create_event_source();
-                if tx.send(owner).is_err() {
-                    return;
-                }
-                let mut source = match source {
-                    Ok(source) => source,
-                    Err(e) => {
-                        error!("Failed to create input event source: {e}");
-                        return;
-                    }
-                };
-                match self.prepare(&source) {
-                    Ok(epoll) => self.work_events(&mut source, epoll),
-                    Err(e) => error!("Failed to start input worker: {e}"),
-                }
-            })
-            .unwrap();
-        *backend = Some(rx.recv().unwrap());
-        worker
+            .spawn(|| self.work())
+            .unwrap()
     }
 
-    fn prepare(&self, source: &impl InputEventSource) -> io::Result<Epoll> {
-        let epoll = Epoll::new()?;
-        let event = source.notification_event().map_err(io::Error::other)?;
-        if event.read_size() != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "input requires a readiness-only event",
-            ));
-        }
-        for (fd, token) in [
-            (event.as_fd().as_raw_fd(), EVENTQ_USER),
-            (self.event_q.event.as_raw_fd(), EVENTQ),
-            (self.status_q.event.as_raw_fd(), STATUSQ),
-            (self.stop_fd.as_raw_fd(), QUIT),
-        ] {
-            epoll.ctl(
+    fn work(mut self) {
+        debug!("input worker: starting");
+
+        // Create the events instance in this thread
+        let mut events_instance = match self.backend_wrapper.create_instance() {
+            Ok(instance) => instance,
+            Err(e) => {
+                error!("Failed to create events instance: {:?}", e);
+                return;
+            }
+        };
+
+        const EVENTQ: u64 = 1;
+        const STATUSQ: u64 = 2;
+        const EVENTQ_USER: u64 = 3;
+        const QUIT: u64 = 4;
+        // Set up epoll to wait for events
+        let mut epoll = Epoll::new().expect("Failed to create epoll");
+
+        let ready_fd = match events_instance.get_read_notify_fd() {
+            Ok(fd) => fd,
+            Err(e) => {
+                error!("Failed to get ready fd: {:?}", e);
+                return;
+            }
+        };
+
+        epoll
+            .ctl(
                 ControlOperation::Add,
-                fd,
-                &EpollEvent::new(EventSet::IN, token),
-            )?;
-        }
-        Ok(epoll)
-    }
+                ready_fd.as_raw_fd(),
+                &EpollEvent::new(EventSet::IN, EVENTQ_USER),
+            )
+            .expect("Failed to add ready fd to epoll");
+        epoll
+            .ctl(
+                ControlOperation::Add,
+                self.event_q.event.as_raw_fd(),
+                &EpollEvent::new(EventSet::IN, EVENTQ),
+            )
+            .expect("Failed to add ready fd to epoll");
+        epoll
+            .ctl(
+                ControlOperation::Add,
+                self.status_q.event.as_raw_fd(),
+                &EpollEvent::new(EventSet::IN, STATUSQ),
+            )
+            .expect("Failed to add ready fd to epoll");
+        epoll
+            .ctl(
+                ControlOperation::Add,
+                self.stop_fd.as_raw_fd(),
+                &EpollEvent::new(EventSet::IN, QUIT),
+            )
+            .expect("Failed to add stop fd to epoll");
 
-    fn work_events(&mut self, source: &mut impl InputEventSource, mut epoll: Epoll) {
         let mut events = vec![EpollEvent::default(); 16];
 
         'event_loop: loop {
@@ -124,12 +132,12 @@ impl InputWorker {
                 match event.data() {
                     EVENTQ_USER => {
                         trace!("EVENTQ_USER");
-                        needs_interrupt |= self.process_event_queue(source);
+                        needs_interrupt |= self.process_event_queue(&mut events_instance);
                     }
                     EVENTQ => {
                         self.event_q.event.read().unwrap();
                         trace!("EVENTQ");
-                        needs_interrupt |= self.process_event_queue(source);
+                        needs_interrupt |= self.process_event_queue(&mut events_instance);
                     }
                     STATUSQ => {
                         self.status_q.event.read().unwrap();
@@ -156,18 +164,18 @@ impl InputWorker {
     /// Fills a virtqueue with events from the source. Returns the number of bytes written.
     fn fill_event_virtqueue(
         &mut self,
-        source: &mut impl InputEventSource,
+        events_instance: &mut InputEventProviderInstance,
         writer: &mut Writer,
     ) -> Result<(usize, bool), ()> {
         let avail_bytes = writer.available_bytes();
         let mut eof = false;
         while writer.bytes_written() + size_of::<VirtioInputEvent>() <= avail_bytes {
-            match source.next_event() {
+            match events_instance.next_event() {
                 Ok(Some(event)) => {
                     let virtio_event = VirtioInputEvent {
                         type_: event.type_,
                         code: event.code,
-                        value: event.value,
+                        value: event.value as i32,
                     };
                     debug!("Writing: {virtio_event:?}");
                     writer
@@ -189,7 +197,7 @@ impl InputWorker {
         Ok((writer.bytes_written(), eof))
     }
 
-    fn process_event_queue(&mut self, source: &mut impl InputEventSource) -> bool {
+    fn process_event_queue(&mut self, events_instance: &mut InputEventProviderInstance) -> bool {
         let mut needs_interrupt = false;
         let mem = self.mem.clone();
 
@@ -202,7 +210,9 @@ impl InputWorker {
                 }
             };
 
-            let (bytes_written, eof) = self.fill_event_virtqueue(source, &mut writer).unwrap();
+            let (bytes_written, eof) = self
+                .fill_event_virtqueue(events_instance, &mut writer)
+                .unwrap();
 
             if bytes_written != 0 {
                 self.event_q

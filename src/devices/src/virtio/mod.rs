@@ -24,7 +24,7 @@ pub mod file_traits;
 pub mod fs;
 #[cfg(feature = "gpu")]
 pub mod gpu;
-#[cfg(all(unix, feature = "input"))]
+#[cfg(feature = "input")]
 pub mod input;
 pub mod linux_errno;
 mod mmio;
