@@ -17,7 +17,7 @@ pub mod released_ram;
 extern crate log;
 
 use bindings::*;
-pub use released_ram::{FaultOutcome, ReleasedRam, ReleasedRamStats};
+pub use released_ram::{FaultOutcome, ReleasedRam, ReleasedRamStats, StrayGuard};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
@@ -894,6 +894,9 @@ pub struct HvfVcpu<'a> {
     /// ranges recorded here are healed in place instead of being treated as MMIO. `None` outside
     /// limina's macOS worker.
     released_ram: Option<Arc<ReleasedRam>>,
+    /// This vCPU's consecutive stray faults, so a hole it is stuck on reaches the cap whatever
+    /// the other vCPUs are doing.
+    stray_guard: StrayGuard,
 }
 
 impl HvfVcpu<'_> {
@@ -944,6 +947,7 @@ impl HvfVcpu<'_> {
             power: VcpuPower::Running,
             vtimer_offset: Cell::new(0),
             released_ram: None,
+            stray_guard: StrayGuard::default(),
         })
     }
 
@@ -1711,7 +1715,7 @@ impl HvfVcpu<'_> {
                 // interpretation: RAM re-touches are often ISV=0 (stp/ldp, SIMD), whose srt/sas
                 // fields are meaningless.
                 if let Some(released_ram) = &self.released_ram {
-                    match released_ram.handle_fault(pa, syndrome & 0x3f) {
+                    match released_ram.handle_fault(pa, syndrome & 0x3f, &mut self.stray_guard) {
                         FaultOutcome::Healed | FaultOutcome::Retry => {
                             return Ok(VcpuExit::StageTwoHealed);
                         }
@@ -1758,7 +1762,7 @@ impl HvfVcpu<'_> {
                 // other instruction abort is a guest state we don't model.
                 let pa = self.vcpu_exit.exception.physical_address;
                 if let Some(released_ram) = &self.released_ram {
-                    match released_ram.handle_fault(pa, syndrome & 0x3f) {
+                    match released_ram.handle_fault(pa, syndrome & 0x3f, &mut self.stray_guard) {
                         FaultOutcome::Healed | FaultOutcome::Retry => {
                             return Ok(VcpuExit::StageTwoHealed);
                         }
