@@ -267,7 +267,7 @@ pub struct Vmm {
     /// limina M9.3: the attached virtio-gpu device itself, for GPU snapshot/replay (the venus
     /// re-creation journal round-trip with the GPU worker). `None` if no GPU is configured.
     #[cfg(feature = "gpu")]
-    gpu_device: Option<Arc<Mutex<devices::virtio::Gpu>>>,
+    gpu_device: Option<Arc<Mutex<dyn devices::virtio::gpu::GpuReplay>>>,
 
     /// limina: a handle for pushing balloon targets into the live virtio-balloon device, captured
     /// when the balloon is attached. `None` if no balloon (e.g. the `tee` build).
@@ -350,7 +350,7 @@ impl Vmm {
 
     /// limina M9.3: record the GPU device at attach time, for snapshot/replay.
     #[cfg(feature = "gpu")]
-    pub fn set_gpu_device(&mut self, gpu: Arc<Mutex<devices::virtio::Gpu>>) {
+    pub fn set_gpu_device(&mut self, gpu: Arc<Mutex<dyn devices::virtio::gpu::GpuReplay>>) {
         self.gpu_device = Some(gpu);
     }
 

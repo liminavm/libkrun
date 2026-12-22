@@ -706,7 +706,7 @@ fn put_display(buf: &mut Vec<u8>, d: &DisplayInfo) {
     put_u32(buf, d.height);
     put_u32(buf, d.position.0);
     put_u32(buf, d.position.1);
-    buf.push(d.connected as u8);
+    buf.push(d.enabled as u8);
     match &d.edid {
         DisplayInfoEdid::Generated(p) => {
             buf.push(0);
@@ -786,7 +786,7 @@ fn get_display(c: &mut Cursor) -> Option<DisplayInfo> {
         height,
         position,
         edid,
-        connected,
+        enabled: connected,
     })
 }
 
@@ -990,14 +990,14 @@ mod tests {
                             refresh_hz: 60,
                         }),
                     }),
-                    connected: true,
+                    enabled: true,
                 },
                 DisplayInfo {
                     width: 800,
                     height: 600,
                     position: (0, 0),
                     edid: DisplayInfoEdid::Provided(vec![0x9c; 128].into_boxed_slice()),
-                    connected: false,
+                    enabled: false,
                 },
             ],
         };
@@ -1055,7 +1055,7 @@ mod tests {
         assert_eq!(got.displays.len(), 2);
         let d0 = &got.displays[0];
         assert_eq!(
-            (d0.width, d0.height, d0.position, d0.connected),
+            (d0.width, d0.height, d0.position, d0.enabled),
             (2560, 1440, (100, 200), true)
         );
         let DisplayInfoEdid::Generated(p0) = &d0.edid else {
@@ -1066,7 +1066,7 @@ mod tests {
         };
         assert_eq!(p0, want);
         let d1 = &got.displays[1];
-        assert_eq!((d1.width, d1.height, d1.connected), (800, 600, false));
+        assert_eq!((d1.width, d1.height, d1.enabled), (800, 600, false));
         let DisplayInfoEdid::Provided(bytes) = &d1.edid else {
             panic!("display 1 lost its provided EDID blob")
         };

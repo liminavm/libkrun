@@ -24,7 +24,7 @@ use super::protocol::VIRTIO_GPU_EVENT_DISPLAY;
 use super::timing::{SHM_ID_TIMING, TIMING_SIZE};
 use super::virtio_gpu::{GpuActivation, GpuBackendConfig};
 use super::worker::{Worker, WorkerCmd};
-use crate::display::{DisplayInfo, EdidParams};
+use crate::display::EdidParams;
 use crate::virtio::InterruptTransport;
 use krun_display::DisplayBackend;
 #[cfg(target_os = "macos")]
@@ -157,7 +157,23 @@ impl DisplayResizeHandle {
     }
 }
 
-pub struct Gpu {
+/// limina M9.3: the snapshot half of [`Gpu`], for a holder that does not know its display backend.
+pub trait GpuReplay: Send {
+    /// Serializes the GPU re-creation state (the rutabaga journal, the venus wire journals and
+    /// the mapped-blob contents). Call with the vCPUs quiesced. `None` means nothing to save
+    /// (software-2D, stock guest, or an empty journal).
+    fn snapshot_gpu(&self) -> Option<Vec<u8>>;
+
+    /// Stages a GPU snapshot payload for replay. The worker replays it at the next activation —
+    /// which on the restore path is the guest thaw's DRIVER_OK, right after the thaw reset
+    /// (which would wipe an earlier replay) and before any queue command. Replaying earlier also
+    /// deadlocks: the blob-mapping messages it emits are serviced by a VMM thread that only
+    /// starts after `build_microvm` returns.
+    fn restore_gpu(&mut self, data: Vec<u8>);
+}
+
+/// A virtio GPU device. Its worker creates and owns the display context.
+pub struct Gpu<F> {
     pub(crate) avail_features: u64,
     pub(crate) acked_features: u64,
     pub(crate) device_state: DeviceState,
@@ -174,8 +190,8 @@ pub struct Gpu {
     /// limina: signs the pipeline-cache data the renderer hands the guest; see
     /// [`Self::set_pipeline_cache_key`].
     pipeline_cache_key: Option<rutabaga_gfx::PipelineCacheKey>,
-    displays: Box<[DisplayInfo]>,
-    display_backend: DisplayBackend<'static>,
+    num_scanouts: u32,
+    display_backend: Option<F>,
     blob_alignment: u32,
     /// The long-lived gpu worker thread. Spawned once (on first `activate()`) and kept across
     /// resets — it owns the process-global, thread-bound renderer for the whole VMM lifetime.
@@ -216,14 +232,14 @@ pub struct Gpu {
     ext: Option<GpuExtConfig>,
 }
 
-impl Gpu {
+impl<F: DisplayBackend + 'static> Gpu<F> {
     pub fn new(
         backend_config: GpuBackendConfig,
         software_2d: bool,
-        displays: Box<[DisplayInfo]>,
-        display_backend: DisplayBackend<'static>,
+        num_scanouts: u32,
+        display_backend: F,
         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
-    ) -> super::Result<Gpu> {
+    ) -> super::Result<Self> {
         Ok(Gpu {
             avail_features: if software_2d {
                 AVAIL_FEATURES_SOFTWARE_2D
@@ -240,8 +256,8 @@ impl Gpu {
             map_sender,
             export_table: None,
             pipeline_cache_key: None,
-            displays,
-            display_backend,
+            num_scanouts,
+            display_backend: Some(display_backend),
             // Blobs are mapped into the guest in host pages, which can be
             // larger than the guest's (16 KiB on Apple silicon).
             blob_alignment: unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u32,
@@ -269,7 +285,7 @@ impl Gpu {
         DisplayResizeHandle {
             resize_evt: self.resize_evt.clone(),
             pending: self.resize_pending.clone(),
-            num_displays: self.displays.len(),
+            num_displays: self.num_scanouts as usize,
         }
     }
 
@@ -361,7 +377,7 @@ impl Gpu {
     */
 }
 
-impl Gpu {
+impl<F: DisplayBackend + 'static> Gpu<F> {
     /// Spawn the long-lived worker thread (which owns the process-global renderer) if it
     /// isn't running yet, and return the command channel. Called on first activation, and
     /// early by the restore path so a GPU snapshot replay can run before the guest does.
@@ -384,8 +400,10 @@ impl Gpu {
                 self.map_sender.clone(),
                 self.export_table.take(),
                 self.pipeline_cache_key.take(),
-                self.displays.clone(),
-                self.display_backend,
+                self.num_scanouts,
+                self.display_backend
+                    .take()
+                    .expect("the worker is spawned once"),
                 self.events_read.clone(),
                 self.resize_evt.clone(),
                 self.resize_pending.clone(),
@@ -399,11 +417,10 @@ impl Gpu {
         }
         self.worker_tx.as_ref().unwrap()
     }
+}
 
-    /// limina M9.3: ask the worker to serialize the GPU re-creation state (the rutabaga
-    /// journal, the venus wire journals and the mapped-blob contents). Call with the vCPUs
-    /// quiesced. `None` means nothing to save (software-2D, stock guest, or an empty journal).
-    pub fn snapshot_gpu(&self) -> Option<Vec<u8>> {
+impl<F: DisplayBackend + 'static> GpuReplay for Gpu<F> {
+    fn snapshot_gpu(&self) -> Option<Vec<u8>> {
         let tx = self.worker_tx.as_ref()?;
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         tx.send(WorkerCmd::Snapshot { reply: reply_tx }).ok()?;
@@ -411,18 +428,13 @@ impl Gpu {
         reply_rx.recv().ok().flatten()
     }
 
-    /// limina M9.3: stage a GPU snapshot payload for replay. The worker replays it at the
-    /// next activation — which on the restore path is the guest thaw's DRIVER_OK, right
-    /// after the thaw reset (which would wipe an earlier replay) and before any queue
-    /// command. Replaying earlier also deadlocks: the blob-mapping messages it emits are
-    /// serviced by a VMM thread that only starts after `build_microvm` returns.
-    pub fn restore_gpu(&mut self, data: Vec<u8>) {
+    fn restore_gpu(&mut self, data: Vec<u8>) {
         *self.pending_restore.lock().unwrap() = Some(data);
         *self.restore_done.0.lock().unwrap() = false;
     }
 }
 
-impl VirtioDevice for Gpu {
+impl<F: DisplayBackend + 'static> VirtioDevice for Gpu<F> {
     fn avail_features(&self) -> u64 {
         self.avail_features
     }
@@ -474,7 +486,7 @@ impl VirtioDevice for Gpu {
             // VIRTIO_GPU_EVENT_DISPLAY bit tells it to re-fetch GET_DISPLAY_INFO (runtime resize).
             events_read: self.events_read.load(Ordering::SeqCst),
             events_clear: 0,
-            num_scanouts: self.displays.len() as u32,
+            num_scanouts: self.num_scanouts,
             // No renderer in software-2D-only mode → no capsets to advertise. Otherwise
             // advertise exactly the requested capsets, the mask create_rutabaga() gives the
             // builder: the guest reads this during probe, before the renderer exists.
@@ -657,7 +669,7 @@ impl VirtioDevice for Gpu {
     }
 }
 
-impl Drop for Gpu {
+impl<F> Drop for Gpu<F> {
     fn drop(&mut self) {
         // Reap the long-lived worker thread (it isn't joined on reset anymore). Closing the
         // command channel would also end it, but the explicit Shutdown + stop_fd kick wakes it
@@ -677,61 +689,11 @@ impl Drop for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::display::NoopDisplayBackend;
     use crate::legacy::DummyIrqChip;
     use crate::virtio::{InterruptTransport, Queue};
-    use krun_display::{
-        DisplayBackend, DisplayBackendBasicFramebuffer, DisplayBackendError, DisplayBackendNew,
-        IntoDisplayBackend, Rect, ResourceFormat, basic_framebuffer_backend,
-    };
     use std::sync::Arc;
     use vm_memory::GuestAddress;
-
-    /// Minimal no-op display backend so the reset test can spin a real worker thread
-    /// without a window/capture sink. Its frame methods are never reached (no queue
-    /// activity); only `new` is invoked, via `VirtioGpu::new`'s `create_instance`.
-    struct StubBackend {
-        buf: Vec<u8>,
-    }
-    impl DisplayBackendNew<()> for StubBackend {
-        fn new(_userdata: Option<&()>) -> Self {
-            StubBackend { buf: vec![0u8; 4] }
-        }
-    }
-    impl DisplayBackendBasicFramebuffer for StubBackend {
-        fn configure_scanout(
-            &mut self,
-            _scanout_id: u32,
-            _display_width: u32,
-            _display_height: u32,
-            _width: u32,
-            _height: u32,
-            _format: ResourceFormat,
-        ) -> Result<(), DisplayBackendError> {
-            Ok(())
-        }
-        fn disable_scanout(&mut self, _scanout_id: u32) -> Result<(), DisplayBackendError> {
-            Ok(())
-        }
-        fn alloc_frame(
-            &mut self,
-            _scanout_id: u32,
-        ) -> Result<(u32, &mut [u8]), DisplayBackendError> {
-            Ok((0, &mut self.buf))
-        }
-        fn present_frame(
-            &mut self,
-            _scanout_id: u32,
-            _frame_id: u32,
-            _rect: Option<&Rect>,
-        ) -> Result<(), DisplayBackendError> {
-            Ok(())
-        }
-    }
-    impl IntoDisplayBackend<()> for StubBackend {
-        fn into_display_backend(userdata: Option<&()>) -> DisplayBackend<'_> {
-            basic_framebuffer_backend::display_backend::<(), Self>(userdata)
-        }
-    }
 
     fn dummy_device_queue() -> DeviceQueue {
         DeviceQueue::new(
@@ -740,13 +702,12 @@ mod tests {
         )
     }
 
-    fn test_gpu() -> Gpu {
-        let backend = StubBackend::into_display_backend(None);
+    fn test_gpu() -> Gpu<NoopDisplayBackend> {
         Gpu::new(
             GpuBackendConfig::default(),
             true, // software_2d -> no rutabaga, no renderer init
-            Vec::<DisplayInfo>::new().into_boxed_slice(),
-            backend,
+            0,
+            NoopDisplayBackend,
             #[cfg(target_os = "macos")]
             crossbeam_channel::unbounded().0,
         )
@@ -798,15 +759,13 @@ mod tests {
         drop(gpu);
     }
 
-    use crate::display::NoopDisplayBackend;
-
     #[test]
     fn blob_alignment_offered() {
         let gpu = Gpu::new(
             GpuBackendConfig::default(),
             false,
-            Box::new([]),
-            NoopDisplayBackend::into_display_backend(None),
+            0,
+            NoopDisplayBackend,
             #[cfg(target_os = "macos")]
             crossbeam_channel::unbounded().0,
         )

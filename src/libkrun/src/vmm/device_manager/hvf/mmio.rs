@@ -413,7 +413,7 @@ impl MMIODeviceManager {
         Ok(())
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", feature = "tpm"))]
     /// Register a TPM 2.0 behind the TIS MMIO interface (`tcg,tpm-tis-mmio`): five 4 KiB
     /// locality windows, page-aligned so locality `n` sits at `base + n * 0x1000` as the guest
     /// driver computes it. Takes **no interrupt** — the guest polls — and so, like cpufreq, is
