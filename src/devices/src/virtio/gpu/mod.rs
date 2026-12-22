@@ -10,7 +10,7 @@ mod worker;
 use super::descriptor_utils::Error as DescriptorError;
 
 pub use self::defs::uapi::VIRTIO_ID_GPU as TYPE_GPU;
-pub use self::device::{DisplayResizeHandle, DisplayUpdate, Gpu};
+pub use self::device::{DisplayResizeHandle, DisplayUpdate, Gpu, GpuReplay};
 pub use self::virtio_gpu::GpuBackendConfig;
 pub use rutabaga_gfx::PipelineCacheKey;
 

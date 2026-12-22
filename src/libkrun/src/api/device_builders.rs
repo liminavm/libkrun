@@ -27,7 +27,9 @@ use crate::vmm::Vmm;
 use crate::vmm::builder::attach_pci_device;
 use crate::vmm::builder::{attach_mmio_device, setup_terminal_raw_mode};
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
-use devices::display::{DisplayInfo, DisplayInfoEdid, PhysicalSize};
+use devices::display::MAX_DISPLAYS;
+#[cfg(any(feature = "gpu", all(feature = "vhost-user", target_os = "linux")))]
+use devices::display::NoopDisplayBackend;
 use devices::legacy::IrqChip;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 use devices::virtio::CrossDomainChannel;
@@ -48,6 +50,12 @@ use devices::virtio::gpu::ext::{DOORBELL_STRIDE, DoorbellDevice, GpuExtConfig, G
 #[cfg(feature = "gpu")]
 use devices::virtio::gpu::timing::TimingPage;
 use devices::virtio::{PortDescription, VirtioDevice, VirtioShmRegion, VmmExitObserver, port_io};
+#[cfg(any(feature = "gpu", feature = "vhost-user"))]
+use krun_display::DisplayBackend;
+#[cfg(feature = "gpu")]
+use krun_display::DisplayFeatures;
+#[cfg(all(unix, feature = "input"))]
+use krun_input::InputBackend;
 use polly::event_manager::{EventManager, Subscriber};
 #[cfg(feature = "gpu")]
 use vm_memory::Address;
@@ -2148,7 +2156,7 @@ export_bitflags! {
             /// The proxy's frames already carry correct checksums (it builds them in its own
             /// network stack), so a guest that negotiated GUEST_CSUM may skip verifying them.
             /// Never pass it for a proxy that relays frames from a wire.
-            const CSUM_VALID = 1 << 2;
+            const CSUM_VALID = 4;
         }
     }
 }
@@ -2437,193 +2445,18 @@ impl<'vmm> AttachDevice<'vmm> for NetDevice {
     }
 }
 
-/// Builder for display configuration.
+/// The display backend's display count, checked against the GPU's
+/// scanout limit.
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
-pub struct DisplayInfoBuilder {
-    pub(crate) inner: DisplayInfo,
-}
-
-#[cfg_attr(
-    feature = "ffi",
-    ffier::export(cfg = "any(feature = \"gpu\", feature = \"vhost-user\")")
-)]
-#[cfg_attr(
-    not(feature = "ffi"),
-    cfg(any(feature = "gpu", feature = "vhost-user"))
-)]
-impl DisplayInfoBuilder {
-    pub fn new(width: u32, height: u32) -> Self {
-        Self {
-            inner: DisplayInfo::new(width, height),
-        }
+fn checked_max_displays(backend: &impl DisplayBackend) -> Result<u32, ConfigurationError> {
+    let count = backend.max_displays();
+    if count as usize > MAX_DISPLAYS {
+        return Err(ConfigurationError::invalid_arg(
+            "backend",
+            format!("display backend reports {count} displays, the maximum is {MAX_DISPLAYS}"),
+        ));
     }
-
-    #[cfg_attr(feature = "ffi", ffier(returns_self))]
-    pub fn edid(mut self, edid: &[u8]) -> Self {
-        self.inner.edid = DisplayInfoEdid::Provided(edid.to_vec().into_boxed_slice());
-        self
-    }
-
-    #[cfg_attr(feature = "ffi", ffier(returns_self))]
-    pub fn dpi(mut self, dpi: u32) -> Self {
-        match &mut self.inner.edid {
-            DisplayInfoEdid::Generated(params) => {
-                params.physical_size = PhysicalSize::Dpi(dpi);
-            }
-            DisplayInfoEdid::Provided(_) => {}
-        }
-        self
-    }
-
-    #[cfg_attr(feature = "ffi", ffier(returns_self))]
-    pub fn physical_size(mut self, width_mm: u16, height_mm: u16) -> Self {
-        match &mut self.inner.edid {
-            DisplayInfoEdid::Generated(params) => {
-                params.physical_size = PhysicalSize::DimensionsMillimeters(width_mm, height_mm);
-            }
-            DisplayInfoEdid::Provided(_) => {}
-        }
-        self
-    }
-
-    #[cfg_attr(feature = "ffi", ffier(returns_self))]
-    pub fn refresh_rate(mut self, rate: u32) -> Self {
-        match &mut self.inner.edid {
-            DisplayInfoEdid::Generated(params) => {
-                params.refresh_rate = rate;
-            }
-            DisplayInfoEdid::Provided(_) => {}
-        }
-        self
-    }
-
-    /// Set the PNP manufacturer ID and product name of the generated EDID.
-    ///
-    /// `manufacturer` must be exactly 3 ASCII uppercase letters and
-    /// `display_name` at most 13 bytes, matching the EDID descriptor limits.
-    #[cfg_attr(feature = "ffi", ffier(returns_self))]
-    pub fn edid_name(
-        mut self,
-        manufacturer: &str,
-        display_name: &str,
-    ) -> Result<Self, ConfigurationError> {
-        let DisplayInfoEdid::Generated(params) = &mut self.inner.edid else {
-            return Ok(self);
-        };
-        let mfr = manufacturer.as_bytes();
-        if mfr.len() != 3 || !mfr.iter().all(u8::is_ascii_uppercase) {
-            return Err(ConfigurationError::invalid_arg(
-                "manufacturer",
-                format!("EDID manufacturer ID {manufacturer:?} is not 3 uppercase ASCII letters"),
-            ));
-        }
-        if display_name.is_empty() || display_name.len() > 13 {
-            return Err(ConfigurationError::invalid_arg(
-                "display_name",
-                format!("EDID display name {display_name:?} is not 1 to 13 bytes long"),
-            ));
-        }
-        // The name descriptor is ASCII, ended by 0x0A and padded with spaces to 13 bytes.
-        let mut product_name = [b' '; 13];
-        product_name[..display_name.len()].copy_from_slice(display_name.as_bytes());
-        if let Some(end) = product_name.get_mut(display_name.len()) {
-            *end = 0x0A;
-        }
-        // Keep the rest of an identity already set; otherwise the historical product and serial.
-        params.identity = Some(devices::display::EdidIdentity {
-            manufacturer: [mfr[0], mfr[1], mfr[2]],
-            product_id: params.identity.map_or(1, |i| i.product_id),
-            serial: params.identity.map_or(1, |i| i.serial),
-            product_name,
-            serial_string: params.identity.and_then(|i| i.serial_string),
-        });
-        Ok(self)
-    }
-}
-
-/// Wraps the pre-ffier display backend and owns the list of displays.
-#[cfg(any(feature = "gpu", feature = "vhost-user"))]
-#[allow(dead_code)]
-pub struct DisplayBackend {
-    pub(crate) inner: krun_display::DisplayBackend<'static>,
-    pub(crate) displays: Vec<DisplayInfo>,
-}
-
-#[cfg_attr(
-    feature = "ffi",
-    ffier::export(cfg = "any(feature = \"gpu\", feature = \"vhost-user\")")
-)]
-#[cfg_attr(
-    not(feature = "ffi"),
-    cfg(any(feature = "gpu", feature = "vhost-user"))
-)]
-impl DisplayBackend {
-    /// Create from the opaque pre-ffier `krun_display_backend` vtable pointer.
-    ///
-    /// # Safety
-    ///
-    /// `vtable` must point to a valid `krun_display_backend` struct of at least
-    /// `vtable_size` bytes. The struct is copied — the caller retains ownership
-    /// of the original.
-    pub fn new(
-        vtable: *const std::ffi::c_void,
-        vtable_size: usize,
-    ) -> Result<Self, ConfigurationError> {
-        if vtable_size < std::mem::size_of::<krun_display::DisplayBackend>() {
-            return Err(ConfigurationError::invalid_arg(
-                "vtable_size",
-                "smaller than krun_display_backend",
-            ));
-        }
-        let backend: krun_display::DisplayBackend =
-            unsafe { std::ptr::read_unaligned(vtable as *const krun_display::DisplayBackend) };
-        if !backend.verify() {
-            return Err(ConfigurationError::invalid_arg(
-                "vtable",
-                "not a valid krun_display_backend",
-            ));
-        }
-        Ok(Self {
-            inner: backend,
-            displays: Vec::new(),
-        })
-    }
-
-    /// Create a display backend without a display, for headless GPU
-    /// acceleration.
-    ///
-    /// No scanouts can be configured: every scanout operation is rejected, so
-    /// the GPU is only usable for off-screen rendering.
-    pub fn new_noop() -> Self {
-        use devices::display::NoopDisplayBackend;
-        use krun_display::IntoDisplayBackend;
-
-        Self {
-            inner: NoopDisplayBackend::into_display_backend(None),
-            displays: Vec::new(),
-        }
-    }
-
-    pub fn add_display(&mut self, display: DisplayInfoBuilder) {
-        self.displays.push(display.inner);
-    }
-}
-
-/// limina: constructors for a Rust embedder, which holds a typed backend rather than a C vtable
-/// and needs [`DisplayInfo`] fields the builder does not expose (an EDID identity, a slot that
-/// boots disconnected).
-#[cfg(any(feature = "gpu", feature = "vhost-user"))]
-impl DisplayBackend {
-    pub fn from_backend(inner: krun_display::DisplayBackend<'static>) -> Self {
-        Self {
-            inner,
-            displays: Vec::new(),
-        }
-    }
-
-    pub fn add_display_info(&mut self, display: DisplayInfo) {
-        self.displays.push(display);
-    }
+    Ok(count)
 }
 
 export_bitflags! {
@@ -2655,11 +2488,106 @@ export_bitflags! {
 #[cfg(feature = "gpu")]
 const EXT_DOORBELL_WINDOW: usize = 256 * DOORBELL_STRIDE as usize;
 
+/// Builds the GPU device for the display backend that was set and registers
+/// it. Built where the backend's concrete type is known, so the device holds
+/// the backend without boxing it.
+#[cfg(feature = "gpu")]
+struct GpuAttachArgs {
+    backend_config: GpuBackendConfig,
+    software_2d: bool,
+    pipeline_cache_key: Option<devices::virtio::PipelineCacheKey>,
+    ext: Option<Arc<dyn GpuExtension>>,
+    #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+    export_table: Option<devices::virtio::fs::ExportTable>,
+}
+
+#[cfg(feature = "gpu")]
+type AttachGpu = Box<
+    dyn FnOnce(&mut AttachContext<'_, '_>, GpuAttachArgs) -> Result<(), ConfigurationError> + Send,
+>;
+
+#[cfg(feature = "gpu")]
+fn attach_gpu(backend: impl DisplayBackend + 'static) -> AttachGpu {
+    Box::new(move |ctx, args| {
+        let num_scanouts = checked_max_displays(&backend)?;
+        if num_scanouts > 0
+            && !backend
+                .features()
+                .contains(DisplayFeatures::BASIC_FRAMEBUFFER)
+        {
+            return Err(ConfigurationError::invalid_arg(
+                "backend",
+                "the built-in GPU requires BASIC_FRAMEBUFFER for display output",
+            ));
+        }
+        let mut gpu = devices::virtio::Gpu::new(
+            args.backend_config,
+            args.software_2d,
+            num_scanouts,
+            backend,
+            #[cfg(target_os = "macos")]
+            ctx.map_sender().expect("macOS requires map_sender for GPU"),
+        )
+        .map_err(|e| {
+            ConfigurationError::Internal(format!("cannot create the GPU device: {e:?}").into())
+        })?;
+
+        if let Some(key) = args.pipeline_cache_key {
+            gpu.set_pipeline_cache_key(key);
+        }
+
+        let inner = Arc::new(Mutex::new(gpu));
+
+        if let Some(region) = ctx.gpu_shm_mapping() {
+            inner.lock().unwrap().set_shm_mapping(Arc::clone(region));
+        }
+
+        if let (Some(ext), Some(((db_addr, db_len), (ar_addr, ar_len)))) =
+            (args.ext, ctx.gpu_ext_windows())
+        {
+            let bell = Arc::new(Mutex::new(DoorbellDevice::new(ext.clone())));
+            ctx.insert_mmio_device(bell, db_addr, db_len)?;
+            let timing = match TimingPage::new() {
+                Ok(t) => Some(Arc::new(t)),
+                Err(e) => {
+                    log::warn!("gpu: no timing page ({e}); the guest keeps its own vblank timer");
+                    None
+                }
+            };
+            if let Some(t) = &timing {
+                ctx.vmm.set_gpu_timing(t.clone());
+            }
+            inner.lock().unwrap().set_extension(GpuExtConfig {
+                ext,
+                arenas_guest_addr: ar_addr,
+                arenas_size: ar_len,
+                doorbells_guest_addr: db_addr,
+                doorbells_size: db_len,
+                timing,
+            });
+        }
+
+        #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+        if let Some(table) = args.export_table {
+            inner.lock().unwrap().set_export_table(table);
+        }
+
+        // limina: capture the runtime display-resize handle before the device is moved into the
+        // bus, so limina-vmm can apply window-resize requests to the live device.
+        ctx.vmm
+            .set_gpu_resize_handle(inner.lock().unwrap().display_resize_handle());
+
+        // limina M9.3: keep a handle to the device for GPU snapshot/replay round-trips.
+        ctx.vmm.set_gpu_device(inner.clone());
+        ctx.register(inner)
+    })
+}
+
 /// A virtio GPU device.
 #[cfg(feature = "gpu")]
 pub struct GpuDevice {
     backend_config: GpuBackendConfig,
-    backend: DisplayBackend,
+    attach: AttachGpu,
     shm_size: usize,
     software_2d: bool,
     pipeline_cache_key: Option<devices::virtio::PipelineCacheKey>,
@@ -2713,7 +2641,7 @@ impl GpuDevice {
 
         Ok(Self {
             backend_config: GpuBackendConfig::new(capsets.bits()),
-            backend: DisplayBackend::new_noop(),
+            attach: attach_gpu(NoopDisplayBackend),
             shm_size: Self::DEFAULT_SHM_SIZE,
             software_2d: false,
             pipeline_cache_key: None,
@@ -2723,9 +2651,11 @@ impl GpuDevice {
         })
     }
 
-    /// Replace the display backend and its scanouts.
-    pub fn set_display_backend(&mut self, backend: DisplayBackend) {
-        self.backend = backend;
+    /// Display output requires `DisplayFeatures::BASIC_FRAMEBUFFER`.
+    /// The GPU takes ownership of the display backend and drops any previous
+    /// backend. It creates the context on the thread that will drive it.
+    pub fn set_display_backend(&mut self, backend: impl DisplayBackend + 'static) {
+        self.attach = attach_gpu(backend);
     }
 
     /// Let `fs` hand guest-exported host file descriptors to this GPU backend.
@@ -2922,67 +2852,17 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
         ctx: &mut AttachContext<'_, 'vmm>,
     ) -> Result<(), ConfigurationError> {
         let software_2d = self.software_2d_only();
-        let displays: Box<[DisplayInfo]> = self.backend.displays.into_boxed_slice();
-
-        let mut gpu = devices::virtio::Gpu::new(
-            self.backend_config,
-            software_2d,
-            displays,
-            self.backend.inner,
-            #[cfg(target_os = "macos")]
-            ctx.map_sender().expect("macOS requires map_sender for GPU"),
+        (self.attach)(
+            ctx,
+            GpuAttachArgs {
+                backend_config: self.backend_config,
+                software_2d,
+                pipeline_cache_key: self.pipeline_cache_key,
+                ext: self.ext.map(|(ext, _)| ext),
+                #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+                export_table: self.export_table,
+            },
         )
-        .map_err(|e| {
-            ConfigurationError::Internal(format!("cannot create the GPU device: {e:?}").into())
-        })?;
-        if let Some(key) = self.pipeline_cache_key {
-            gpu.set_pipeline_cache_key(key);
-        }
-
-        let inner = Arc::new(Mutex::new(gpu));
-
-        if let Some(region) = ctx.gpu_shm_mapping() {
-            inner.lock().unwrap().set_shm_mapping(Arc::clone(region));
-        }
-
-        if let (Some((ext, _)), Some(((db_addr, db_len), (ar_addr, ar_len)))) =
-            (self.ext, ctx.gpu_ext_windows())
-        {
-            let bell = Arc::new(Mutex::new(DoorbellDevice::new(ext.clone())));
-            ctx.insert_mmio_device(bell, db_addr, db_len)?;
-            let timing = match TimingPage::new() {
-                Ok(t) => Some(Arc::new(t)),
-                Err(e) => {
-                    log::warn!("gpu: no timing page ({e}); the guest keeps its own vblank timer");
-                    None
-                }
-            };
-            if let Some(t) = &timing {
-                ctx.vmm.set_gpu_timing(t.clone());
-            }
-            inner.lock().unwrap().set_extension(GpuExtConfig {
-                ext,
-                arenas_guest_addr: ar_addr,
-                arenas_size: ar_len,
-                doorbells_guest_addr: db_addr,
-                doorbells_size: db_len,
-                timing,
-            });
-        }
-
-        #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
-        if let Some(table) = self.export_table {
-            inner.lock().unwrap().set_export_table(table);
-        }
-
-        // limina: capture the runtime display-resize handle before the device is moved into the
-        // bus, so limina-vmm can apply window-resize requests to the live device.
-        ctx.vmm
-            .set_gpu_resize_handle(inner.lock().unwrap().display_resize_handle());
-
-        // limina M9.3: keep a handle to the device for GPU snapshot/replay round-trips.
-        ctx.vmm.set_gpu_device(inner.clone());
-        ctx.register(inner)
     }
 }
 
@@ -2998,6 +2878,28 @@ pub struct VhostUserDevice {
     device: devices::virtio::VhostUserDevice,
     shm_size: Option<usize>,
     backend_shm_size: Option<usize>,
+    attach: AttachVhostUser,
+}
+
+/// Attaches the display backend (if any) and registers the vhost-user device.
+/// Built where the backend's concrete type is known.
+#[cfg(all(feature = "vhost-user", target_os = "linux"))]
+type AttachVhostUser = Box<
+    dyn FnOnce(
+            &mut AttachContext<'_, '_>,
+            devices::virtio::VhostUserDevice,
+        ) -> Result<(), ConfigurationError>
+        + Send,
+>;
+
+#[cfg(all(feature = "vhost-user", target_os = "linux"))]
+fn register_vhost_user<F: DisplayBackend + 'static>(
+    ctx: &mut AttachContext<'_, '_>,
+    device: devices::virtio::VhostUserDevice<F>,
+) -> Result<(), ConfigurationError> {
+    let inner = Arc::new(Mutex::new(device));
+    ctx.subscribe_events(inner.clone())?;
+    ctx.register(inner)
 }
 
 #[cfg_attr(
@@ -3031,15 +2933,12 @@ impl VhostUserDevice {
         } else {
             name.to_string()
         };
-
         let device = devices::virtio::VhostUserDevice::new(
             socket_path,
             device_type,
             name,
             num_queues,
             queue_sizes,
-            Vec::new(),
-            None,
         )
         .map_err(|e| ConfigurationError::Internal(format!("vhost-user: {e}").into()))?;
 
@@ -3053,13 +2952,18 @@ impl VhostUserDevice {
             device,
             shm_size: None,
             backend_shm_size,
+            attach: Box::new(register_vhost_user),
         })
     }
 
-    /// Set the display backend for this device (for vhost-user GPU devices).
-    pub fn set_display_backend(&mut self, backend: DisplayBackend) {
-        self.device.set_gpu_display_info(backend.displays);
-        self.device.set_display_backend(backend.inner);
+    /// The vhost-user GPU takes ownership of the display backend and drops
+    /// any previous backend. It creates the context on the thread that will
+    /// drive it.
+    pub fn set_display_backend(&mut self, backend: impl DisplayBackend + 'static) {
+        self.attach = Box::new(move |ctx, device| {
+            checked_max_displays(&backend)?;
+            register_vhost_user(ctx, device.with_display_backend(backend))
+        });
     }
 
     pub fn set_shm_size(&mut self, _shmid: u8, size: usize) {
@@ -3097,163 +3001,75 @@ impl<'vmm> AttachDevice<'vmm> for VhostUserDevice {
 
     #[cfg_attr(feature = "ffi", ffier(skip))]
     fn attach(
-        self: Box<Self>,
+        mut self: Box<Self>,
         ctx: &mut AttachContext<'_, 'vmm>,
     ) -> Result<(), ConfigurationError> {
         let wants_gpu_shm = self.device.device_type() == devices::virtio::vhost_user::VIRTIO_ID_GPU
             && self.shm_size.or(self.backend_shm_size).is_some();
-        let inner = Arc::new(Mutex::new(self.device));
 
         #[cfg(any(feature = "gpu", feature = "vhost-user"))]
         if wants_gpu_shm && let Some(region) = ctx.resolved_gpu_shm_region() {
-            inner.lock().unwrap().set_shm_region(region.into());
+            self.device.set_shm_region(region.into());
         }
 
-        ctx.subscribe_events(inner.clone())?;
-        ctx.register(inner)
+        (self.attach)(ctx, self.device)
     }
 }
 
+#[cfg(all(unix, feature = "input"))]
+type AttachInput =
+    Box<dyn FnOnce(&mut AttachContext<'_, '_>) -> Result<(), ConfigurationError> + Send>;
+
 /// A virtio input device forwarding host input events to the guest.
-#[cfg(feature = "input")]
-pub struct InputDevice<'vmm> {
-    config_backend: krun_input::InputConfigBackend<'vmm>,
-    events_backend: krun_input::InputEventProviderBackend<'vmm>,
-    _lifetime: PhantomData<&'vmm ()>,
+#[cfg(all(unix, feature = "input"))]
+pub struct InputDevice {
+    attach: AttachInput,
 }
 
 #[cfg_attr(
     feature = "ffi",
-    ffier::export(send, covariant('vmm), cfg = "feature = \"input\"")
+    ffier::export(send, cfg = "all(feature = \"input\", unix)")
 )]
-#[cfg_attr(not(feature = "ffi"), cfg(feature = "input"))]
-impl<'vmm> InputDevice<'vmm> {
-    /// Create from opaque config/events backend vtables.
-    ///
-    /// # Safety
-    ///
-    /// `config_backend` must point to a valid `InputConfigBackend` struct of at
-    /// least `config_backend_size` bytes, and `event_provider_backend` must
-    /// point to a valid `InputEventProviderBackend` struct of at least
-    /// `event_provider_backend_size` bytes. Both structs are copied — the
-    /// caller retains ownership of the originals.
-    pub fn new(
-        config_backend: *const std::ffi::c_void,
-        config_backend_size: usize,
-        event_provider_backend: *const std::ffi::c_void,
-        event_provider_backend_size: usize,
-    ) -> Result<Self, ConfigurationError> {
-        if config_backend_size < std::mem::size_of::<krun_input::InputConfigBackend<'_>>() {
-            return Err(ConfigurationError::invalid_arg(
-                "config_backend_size",
-                "smaller than krun_input_config_backend",
-            ));
-        }
-        if event_provider_backend_size
-            < std::mem::size_of::<krun_input::InputEventProviderBackend<'_>>()
-        {
-            return Err(ConfigurationError::invalid_arg(
-                "event_provider_backend_size",
-                "smaller than krun_input_event_provider_backend",
-            ));
-        }
-        let config_backend: krun_input::InputConfigBackend<'vmm> =
-            unsafe { std::ptr::read_unaligned(config_backend as *const _) };
-        if !config_backend.verify() {
-            return Err(ConfigurationError::invalid_arg(
-                "config_backend",
-                "not a valid krun_input_config_backend",
-            ));
-        }
-        let events_backend: krun_input::InputEventProviderBackend<'vmm> =
-            unsafe { std::ptr::read_unaligned(event_provider_backend as *const _) };
-        if !events_backend.verify() {
-            return Err(ConfigurationError::invalid_arg(
-                "event_provider_backend",
-                "not a valid krun_input_event_provider_backend",
-            ));
-        }
-        Ok(Self {
-            config_backend,
-            events_backend,
-            _lifetime: PhantomData,
-        })
-    }
-
-    /// Create a passthrough input device from an evdev fd.
-    ///
-    /// The fd must refer to a Linux `/dev/input/eventN` device and remain open
-    /// for the lifetime of the returned device. The caller retains ownership.
-    #[cfg(target_os = "linux")]
-    pub fn new_from_fd(input_fd: BorrowedFd<'vmm>) -> Result<Self, ConfigurationError> {
-        use devices::virtio::input::passthrough::PassthroughInputBackend;
-        use krun_input::{IntoInputConfig, IntoInputEvents};
-
-        // The backend ABI stores userdata as a raw pointer. This leaks only the
-        // borrowed wrapper, not the descriptor; the caller-owned descriptor is
-        // kept alive by `'vmm`.
-        // FIXME: Remove this wrapper leak when the manual vtable/userdata ABI is
-        // replaced with an ffier-exported input backend type.
-        let userdata: &'vmm BorrowedFd<'vmm> = Box::leak(Box::new(input_fd));
-
-        let config_backend = PassthroughInputBackend::into_input_config(Some(userdata));
-        let events_backend = PassthroughInputBackend::into_input_events(Some(userdata));
-
-        Ok(Self {
-            config_backend,
-            events_backend,
-            _lifetime: PhantomData,
-        })
-    }
-}
-
-#[cfg(feature = "input")]
-impl sealed::Device for InputDevice<'_> {}
-
-/// limina: a Rust embedder hands over typed backends rather than C vtables.
-#[cfg(feature = "input")]
-impl<'a> InputDevice<'a> {
-    pub fn from_backends(
-        config_backend: krun_input::InputConfigBackend<'a>,
-        events_backend: krun_input::InputEventProviderBackend<'a>,
-    ) -> Self {
+#[cfg_attr(not(feature = "ffi"), cfg(all(unix, feature = "input")))]
+impl InputDevice {
+    /// Takes ownership of the input backend.
+    pub fn new(backend: impl InputBackend + 'static) -> Self {
         Self {
-            config_backend,
-            events_backend,
-            _lifetime: PhantomData,
+            attach: Box::new(move |ctx| {
+                use devices::virtio::input::Input;
+                let device = Input::new(backend).map_err(|e| {
+                    ConfigurationError::Internal(
+                        format!("cannot create the input device: {e:?}").into(),
+                    )
+                })?;
+                ctx.register(Arc::new(Mutex::new(device)))
+            }),
         }
+    }
+
+    /// Duplicates a Linux evdev descriptor and sets it to nonblocking mode.
+    #[cfg(target_os = "linux")]
+    pub fn new_from_fd(input_fd: BorrowedFd<'_>) -> Result<Self, ConfigurationError> {
+        use devices::virtio::input::passthrough::PassthroughInputBackend;
+
+        let backend = PassthroughInputBackend::new(input_fd)
+            .map_err(os_error("set up the evdev input backend"))?;
+        Ok(Self::new(backend))
     }
 }
 
-#[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"input\""))]
-#[cfg_attr(not(feature = "ffi"), cfg(feature = "input"))]
-impl<'vmm> AttachDevice<'vmm> for InputDevice<'vmm> {
+#[cfg(all(feature = "input", unix))]
+impl sealed::Device for InputDevice {}
+
+#[cfg_attr(feature = "ffi", ffier::export(cfg = "all(feature = \"input\", unix)"))]
+#[cfg_attr(not(feature = "ffi"), cfg(all(unix, feature = "input")))]
+impl<'vmm> AttachDevice<'vmm> for InputDevice {
     #[cfg_attr(feature = "ffi", ffier(skip))]
     fn attach(
         self: Box<Self>,
         ctx: &mut AttachContext<'_, 'vmm>,
     ) -> Result<(), ConfigurationError> {
-        use devices::virtio::input::Input;
-        // FIXME: Input spawns a worker thread that requires `'static` backends.
-        // Keep the API lifetime above, but extend it internally until the worker
-        // architecture can carry the actual lifetime.
-        let config_backend = unsafe {
-            std::mem::transmute::<
-                krun_input::InputConfigBackend<'vmm>,
-                krun_input::InputConfigBackend<'static>,
-            >(self.config_backend)
-        };
-        let events_backend = unsafe {
-            std::mem::transmute::<
-                krun_input::InputEventProviderBackend<'vmm>,
-                krun_input::InputEventProviderBackend<'static>,
-            >(self.events_backend)
-        };
-        let input = Input::new(config_backend, events_backend).map_err(|e| {
-            ConfigurationError::Internal(format!("cannot create the input device: {e:?}").into())
-        })?;
-        let inner = Arc::new(Mutex::new(input));
-        ctx.register(inner)
+        (self.attach)(ctx)
     }
 }
 
@@ -3398,16 +3214,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, any(feature = "gpu", feature = "vhost-user")))]
-mod display_backend_tests {
-    use super::DisplayBackend;
-
-    #[test]
-    fn noop_display_backend_instantiates() {
-        DisplayBackend::new_noop().inner.create_instance().unwrap();
-    }
-}
-
 #[cfg(all(test, feature = "gpu"))]
 mod gpu_device_tests {
     use super::{GpuCapset, GpuDevice};
@@ -3481,7 +3287,6 @@ mod gpu_cross_domain_tests {
         ));
     }
 }
-
 #[cfg(all(test, feature = "net", unix))]
 mod net_flags_tests {
     use super::{NetDevice, NetFlags};

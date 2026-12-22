@@ -32,7 +32,6 @@ use super::protocol::{
     virtio_gpu_mem_entry,
 };
 use super::virtio_gpu::{GpuActivation, GpuBackendConfig, VirtioGpu};
-use crate::display::DisplayInfo;
 use crate::virtio::fs::ExportTable;
 use crate::virtio::gpu::device::DisplayUpdate;
 use crate::virtio::gpu::protocol::{
@@ -103,7 +102,7 @@ fn shape_of(d: SurfaceDesc) -> SurfaceShape {
     }
 }
 
-pub struct Worker {
+pub struct Worker<F> {
     /// Wakes the inner epoll loop when a [`WorkerCmd`] is waiting on `cmd_rx` (the queue fds
     /// epoll can't observe the channel). Persistent across activations.
     stop_fd: EventFd,
@@ -120,8 +119,8 @@ pub struct Worker {
     map_sender: Sender<WorkerMessage>,
     export_table: Option<ExportTable>,
     pipeline_cache_key: Option<rutabaga_gfx::PipelineCacheKey>,
-    displays: Box<[DisplayInfo]>,
-    display_backend: DisplayBackend<'static>,
+    num_scanouts: u32,
+    display_backend: F,
     /// limina runtime resize: config-space `events_read`, shared with the device. The worker
     /// sets VIRTIO_GPU_EVENT_DISPLAY here before raising a config-change; the guest clears it.
     events_read: Arc<AtomicU32>,
@@ -149,7 +148,7 @@ pub struct Worker {
     ext: Option<ExtState>,
 }
 
-impl Worker {
+impl<F: DisplayBackend + 'static> Worker<F> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         shm_region: DeviceShm,
@@ -161,8 +160,8 @@ impl Worker {
         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
         export_table: Option<ExportTable>,
         pipeline_cache_key: Option<rutabaga_gfx::PipelineCacheKey>,
-        displays: Box<[DisplayInfo]>,
-        display_backend: DisplayBackend<'static>,
+        num_scanouts: u32,
+        display_backend: F,
         events_read: Arc<AtomicU32>,
         resize_evt: Arc<EventFd>,
         resize_pending: Arc<Mutex<VecDeque<DisplayUpdate>>>,
@@ -187,7 +186,7 @@ impl Worker {
             map_sender,
             export_table,
             pipeline_cache_key,
-            displays,
+            num_scanouts,
             display_backend,
             events_read,
             resize_evt,
@@ -219,8 +218,8 @@ impl Worker {
             self.map_sender.clone(),
             self.export_table.take(),
             self.pipeline_cache_key.take(),
-            self.displays.clone(),
-            self.display_backend,
+            self.num_scanouts,
+            &mut self.display_backend,
             self.dump_gate.clone(),
         );
 
@@ -409,7 +408,7 @@ impl Worker {
     /// comfortably covers the guest-hold ceiling (500 ms) plus a shown-ack round trip;
     /// a session that cannot drain (a guest that died mid-frame) pays it once and takes
     /// the fail-closed wipe exactly as before.
-    fn drain_for_classify(virtio_gpu: &mut VirtioGpu) {
+    fn drain_for_classify(virtio_gpu: &mut VirtioGpu<F::Context>) {
         let start = std::time::Instant::now();
         let deadline = start + std::time::Duration::from_millis(1500);
         loop {
@@ -441,7 +440,7 @@ impl Worker {
     /// async fence-callback threads (ASYNC_FENCE_CB), so it proceeds while we poll. The
     /// used-ring writes land in guest RAM (dumped after this) and the raised IRQs latch
     /// in the GIC (saved after the GPU capture) — restored waiters see signaled fences.
-    fn drain_fences(virtio_gpu: &VirtioGpu) {
+    fn drain_fences(virtio_gpu: &VirtioGpu<F::Context>) {
         let start = std::time::Instant::now();
         let deadline = start + std::time::Duration::from_secs(5);
         loop {
@@ -469,7 +468,7 @@ impl Worker {
     /// the caller falls back to fresh-renderer behavior.
     fn gpu_restore(
         &mut self,
-        virtio_gpu: &mut VirtioGpu,
+        virtio_gpu: &mut VirtioGpu<F::Context>,
         data: &[u8],
         mem: &GuestMemoryMmap,
     ) -> bool {
@@ -510,7 +509,7 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     fn service(
         &mut self,
-        virtio_gpu: &mut VirtioGpu,
+        virtio_gpu: &mut VirtioGpu<F::Context>,
         mem: &GuestMemoryMmap,
         control_evt: &EventFd,
         control_queue: &Arc<Mutex<VirtQueue>>,
@@ -856,7 +855,7 @@ impl Worker {
     #[cfg(target_os = "macos")]
     fn create_ext_surface(
         &mut self,
-        virtio_gpu: &mut VirtioGpu,
+        virtio_gpu: &mut VirtioGpu<F::Context>,
         ctx: u32,
         req: virtio_gpu_limina_surface_create,
     ) -> VirtioGpuResult {
@@ -891,7 +890,7 @@ impl Worker {
     #[cfg(target_os = "macos")]
     fn import_ext_surface(
         &mut self,
-        virtio_gpu: &mut VirtioGpu,
+        virtio_gpu: &mut VirtioGpu<F::Context>,
         ctx: u32,
         req: virtio_gpu_limina_surface_import,
     ) -> VirtioGpuResult {
@@ -919,7 +918,7 @@ impl Worker {
     #[cfg(not(target_os = "macos"))]
     fn import_ext_surface(
         &mut self,
-        _virtio_gpu: &mut VirtioGpu,
+        _virtio_gpu: &mut VirtioGpu<F::Context>,
         _ctx: u32,
         _req: virtio_gpu_limina_surface_import,
     ) -> VirtioGpuResult {
@@ -929,7 +928,7 @@ impl Worker {
     #[cfg(not(target_os = "macos"))]
     fn create_ext_surface(
         &mut self,
-        _virtio_gpu: &mut VirtioGpu,
+        _virtio_gpu: &mut VirtioGpu<F::Context>,
         _ctx: u32,
         _req: virtio_gpu_limina_surface_create,
     ) -> VirtioGpuResult {
@@ -939,7 +938,7 @@ impl Worker {
     /// limina: the extension's section of a snapshot, empty without one. Every context is exported
     /// first, which waits for its committed work (or loses the context), so the fence drain that
     /// follows finds its fences answered.
-    fn snapshot_ext(&self, virtio_gpu: &VirtioGpu) -> Vec<u8> {
+    fn snapshot_ext(&self, virtio_gpu: &VirtioGpu<F::Context>) -> Vec<u8> {
         let Some(ext) = self.ext.as_ref() else {
             return Vec::new();
         };
@@ -980,7 +979,11 @@ impl Worker {
     /// limina restore, before the other renderers' replay: the extension's contexts, arenas,
     /// exports and imports, then the surfaces contexts made, which that replay names.
     #[cfg(target_os = "macos")]
-    fn restore_ext_resources(&mut self, virtio_gpu: &mut VirtioGpu, s: &ExtSnapshot) -> bool {
+    fn restore_ext_resources(
+        &mut self,
+        virtio_gpu: &mut VirtioGpu<F::Context>,
+        s: &ExtSnapshot,
+    ) -> bool {
         let Some(ext) = self.ext.as_mut() else {
             error!("gpu restore: the snapshot has an extension section and this device none");
             return false;
@@ -1041,7 +1044,11 @@ impl Worker {
     /// limina restore, after the other renderers' replay: surfaces contexts imported, which may
     /// be resources that replay made, then every ring where it stopped.
     #[cfg(target_os = "macos")]
-    fn restore_ext_rings(&mut self, virtio_gpu: &mut VirtioGpu, s: &ExtSnapshot) -> bool {
+    fn restore_ext_rings(
+        &mut self,
+        virtio_gpu: &mut VirtioGpu<F::Context>,
+        s: &ExtSnapshot,
+    ) -> bool {
         let Some(ext) = self.ext.as_mut() else {
             return false;
         };
@@ -1132,7 +1139,7 @@ impl Worker {
 
     fn process_gpu_command(
         &mut self,
-        virtio_gpu: &mut VirtioGpu,
+        virtio_gpu: &mut VirtioGpu<F::Context>,
         mem: &GuestMemoryMmap,
         hdr: virtio_gpu_ctrl_hdr,
         cmd: GpuCommand,
@@ -1652,7 +1659,7 @@ impl Worker {
 
     fn process_queue(
         &mut self,
-        virtio_gpu: &mut VirtioGpu,
+        virtio_gpu: &mut VirtioGpu<F::Context>,
         control_queue: &Arc<Mutex<VirtQueue>>,
         cursor_queue: &Arc<Mutex<VirtQueue>>,
         interrupt: &InterruptTransport,
@@ -1847,7 +1854,7 @@ impl Worker {
     /// kick's eventfd is left to epoll, where it costs one wake that finds the queue empty.
     fn service_cursor_queue(
         &mut self,
-        virtio_gpu: &mut VirtioGpu,
+        virtio_gpu: &mut VirtioGpu<F::Context>,
         cursor_queue: &Arc<Mutex<VirtQueue>>,
         interrupt: &InterruptTransport,
         mem: &GuestMemoryMmap,
@@ -1888,7 +1895,7 @@ impl Worker {
     /// scanout (or stall once the ring fills).
     fn process_cursor_queue(
         &mut self,
-        virtio_gpu: &mut VirtioGpu,
+        virtio_gpu: &mut VirtioGpu<F::Context>,
         cursor_queue: &Arc<Mutex<VirtQueue>>,
         mem: &GuestMemoryMmap,
     ) -> bool {

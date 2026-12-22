@@ -29,7 +29,7 @@ pub mod gpu;
 pub mod gpu_snapshot;
 #[cfg(not(feature = "tee"))]
 pub mod i2c;
-#[cfg(feature = "input")]
+#[cfg(all(unix, feature = "input"))]
 pub mod input;
 pub mod linux_errno;
 #[cfg(not(feature = "tee"))]

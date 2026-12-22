@@ -6,17 +6,15 @@
 //! This module provides display-related functionality that can be shared
 //! across different device types (virtio-gpu, vhost-user-gpu, etc.).
 
+#![cfg(any(feature = "gpu", feature = "vhost-user"))]
+
+pub mod display_backend;
 pub mod edid;
 pub mod types;
 
-#[cfg(any(feature = "gpu", feature = "vhost-user"))]
-pub mod display_backend;
-
+pub use display_backend::{NoopDisplay, NoopDisplayBackend, query_displays};
 pub use edid::EdidInfo;
 pub use types::{
     DetailedMode, DisplayInfo, DisplayInfoEdid, EdidIdentity, EdidParams, MAX_DISPLAYS,
-    PhysicalSize, RefreshRange, StandardTiming, StandardTimings,
+    PhysicalSize, RefreshRange, StandardTiming, StandardTimings, edid_bytes,
 };
-
-#[cfg(any(feature = "gpu", feature = "vhost-user"))]
-pub use display_backend::NoopDisplayBackend;
