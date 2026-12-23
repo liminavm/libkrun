@@ -37,9 +37,9 @@ fn main() {
         std::fs::write(head_dir.join(name), bytes).unwrap();
     };
     seed("real-no-gpu", encode_head_for_fuzzing(head));
-    head.gpu = Some((0..64u8).collect());
+    head.gpu = Some((0..64u8).collect::<Vec<_>>()[..].into());
     seed("real-gpu-raw", encode_head_for_fuzzing(head));
-    head.gpu = Some(b"LGPU".repeat(1024));
+    head.gpu = Some(b"LGPU".repeat(1024)[..].into());
     seed("real-gpu-lz4", encode_head_for_fuzzing(head));
     head.gpu = None;
 

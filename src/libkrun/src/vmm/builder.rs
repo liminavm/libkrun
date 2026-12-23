@@ -1770,7 +1770,7 @@ pub fn build_microvm(
     // stays immutable on the fresh-boot path. `restore_release` is `None` for a normal boot.
     #[cfg(target_os = "macos")]
     #[allow(clippy::type_complexity)]
-    let (vcpus, restore_release): (
+    let (vcpus, mut restore_release): (
         Vec<Vcpu>,
         Option<(
             crate::vmm::snapshot::SnapshotFile,
@@ -1937,7 +1937,7 @@ pub fn build_microvm(
     // re-reads the FDT. (The GPU/fs SHM window was excluded at save time and is re-established by
     // the guest, per Strategy A; it is not overwritten here.)
     #[cfg(target_os = "macos")]
-    if let Some((snap, _)) = &restore_release {
+    if let Some((snap, _)) = &mut restore_release {
         let t0 = std::time::Instant::now();
         let stats = snap.apply_ram(vmm.guest_memory()).map_err(|e| {
             error!("restore: applying snapshot RAM failed: {e}");
@@ -1998,10 +1998,10 @@ pub fn build_microvm(
     // in-kernel GIC (distributor + redistributor), then open the gate so each vCPU restores its
     // own register file (including its ICC/CPU-interface regs, on its own thread) and runs.
     #[cfg(target_os = "macos")]
-    if let Some((snap, gate)) = &restore_release {
+    if let Some((snap, gate)) = &mut restore_release {
         let gic = &snap.head.gic;
         let devices = &snap.head.devices;
-        let gpu = &snap.head.gpu;
+        let gpu = snap.head.gpu.take();
         hvf::restore_gic_state(gic)
             .map_err(|_| StartMicrovmError::Internal(crate::vmm::Error::Snapshot))?;
         // Restore the PL061 register file into the fresh GPIO device before releasing the vCPUs, so
@@ -2054,13 +2054,11 @@ pub fn build_microvm(
         // whose venus state it re-creates. A failed replay is logged by the worker and the
         // guest gets the fresh-renderer behavior (session restart), never a wedge.
         #[cfg(feature = "gpu")]
-        if let Some(data) = gpu
-            && vmm.restore_gpu(data.clone())
-        {
-            info!(
-                "restore: staged {}-byte GPU re-creation payload for replay on thaw",
-                data.len()
-            );
+        if let Some(data) = gpu {
+            let len = data.len();
+            if vmm.restore_gpu(data) {
+                info!("restore: staged {len}-byte GPU re-creation payload for replay on thaw");
+            }
         }
         #[cfg(not(feature = "gpu"))]
         let _ = gpu;

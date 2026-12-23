@@ -39,9 +39,11 @@ use rutabaga_gfx::{
     RUTABAGA_MAP_ACCESS_WRITE, RutabagaChannel,
 };
 #[cfg(target_os = "macos")]
+use utils::map_buf::MapBuf;
 use utils::worker_message::WorkerMessage;
 use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
+use super::ext::ExtSnapshot;
 use super::journal::{GpuJournal, GpuJournalOp};
 use super::trace::GpuTraceStats;
 use super::{GpuError, Result};
@@ -1533,13 +1535,13 @@ impl<B: DisplayContext> VirtioGpu<B> {
 
     /// limina M9.3 P1: read a mapped blob's bytes through its host mapping (the
     /// venus vkMapMemory pointer rutabaga resolves). None for unmappable blobs.
-    fn blob_content_read(&mut self, resource_id: u32) -> Option<Vec<u8>> {
+    fn blob_content_read(&mut self, resource_id: u32) -> Option<MapBuf> {
         let size = self.resources.get(&resource_id)?.size as usize;
         let rutabaga = self.rutabaga.as_mut()?;
         let ptr = rutabaga.map_ptr(resource_id).ok()?;
         // Safe: the mapping is alive as long as the resource exists (worker thread
         // owns both), and `size` is the blob's own size.
-        Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.to_vec())
+        Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.into())
     }
 
     fn blob_content_write(&mut self, resource_id: u32, bytes: &[u8]) -> bool {
@@ -1658,15 +1660,15 @@ impl<B: DisplayContext> VirtioGpu<B> {
     }
 
     /// bytes (host allocations, invisible to the guest-RAM dump). Worker thread.
-    /// `ext` is the native-context extension's section, carried as it is.
-    pub fn snapshot_gpu_payload(&mut self, ext: Vec<u8>) -> Option<Vec<u8>> {
+    /// `ext` is the native-context extension's, written as its section.
+    pub fn snapshot_gpu_payload(&mut self, ext: Option<&ExtSnapshot>) -> Option<MapBuf> {
         // Hardware decodes run on threads of their own, so a quiesced guest is not a quiet
         // renderer: a decode may still be writing a target. Everything below reads resource
         // contents, so every decode is brought to rest first.
         if let Some(rutabaga) = self.rutabaga.as_ref() {
             rutabaga.limina_settle_video();
         }
-        if self.rutabaga.is_none() || (self.journal.entries().is_empty() && ext.is_empty()) {
+        if self.rutabaga.is_none() || (self.journal.entries().is_empty() && ext.is_none()) {
             return None;
         }
 
@@ -1680,7 +1682,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
             classic_contents: Vec::new(),
             displays: self.displays.to_vec(),
             scanout_frames: self.capture_scanout_frames(),
-            ext,
+            ext: Default::default(),
         };
 
         let mut ctxs: Vec<(u32, u32)> = Vec::new();
@@ -1729,7 +1731,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
                     .as_ref()
                     .and_then(|r| r.limina_classic_content_export(ctx_id))
                 {
-                    Some(bytes) => payload.classic_contents.push((ctx_id, bytes)),
+                    Some(bytes) => payload.classic_contents.push((ctx_id, bytes.into())),
                     None => warn!("gpu snapshot: content export failed for classic ctx {ctx_id}"),
                 }
                 continue;
@@ -1757,13 +1759,13 @@ impl<B: DisplayContext> VirtioGpu<B> {
                 continue;
             };
             for (mem_id, size) in census {
-                let mut bytes = vec![0u8; size as usize];
+                let mut bytes = MapBuf::zeroed(size as usize);
                 if self
                     .rutabaga
                     .as_ref()
                     .is_some_and(|r| r.limina_memory_read(ctx_id, mem_id, &mut bytes))
                 {
-                    payload.memory_contents.push((ctx_id, mem_id, bytes));
+                    payload.memory_contents.push((ctx_id, mem_id, bytes.into()));
                 } else {
                     warn!(
                         "gpu snapshot: content read failed for ctx {ctx_id} mem {mem_id} ({size} bytes)"
@@ -1774,7 +1776,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
 
         for res_id in mapped {
             match self.blob_content_read(res_id) {
-                Some(bytes) => payload.blob_contents.push((res_id, bytes)),
+                Some(bytes) => payload.blob_contents.push((res_id, bytes.into())),
                 None => warn!("gpu snapshot: mapped blob {res_id} content unreadable"),
             }
         }
@@ -1795,7 +1797,13 @@ impl<B: DisplayContext> VirtioGpu<B> {
             payload.classic_contents.len(),
             classic_bytes >> 20
         );
-        Some(payload.to_bytes())
+        Some(
+            payload.to_bytes_with(ext.map_or(0, ExtSnapshot::content_len), |buf| {
+                if let Some(ext) = ext {
+                    ext.write_to(buf);
+                }
+            }),
+        )
     }
 
     /// limina M9.3 P1 restore: replay the GPU section into the fresh renderer —
@@ -1862,8 +1870,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
             .iter()
             .map(|(c, b)| (*c, b.as_slice()))
             .collect();
-        let contents: HashMap<u32, &Vec<u8>> =
-            blob_contents.iter().map(|(id, b)| (*id, b)).collect();
+        let contents: HashMap<u32, &[u8]> =
+            blob_contents.iter().map(|(id, b)| (*id, &b[..])).collect();
 
         // A structural rutabaga failure (context/blob/mapping) leaves guest-visible state
         // missing and fails the replay. Journal drops are not that: the renderer absorbs and

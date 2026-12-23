@@ -25,6 +25,7 @@ pub mod windows;
 pub use windows::epoll;
 #[cfg(target_os = "windows")]
 pub use windows::eventfd;
+pub mod map_buf;
 pub mod pollable_channel;
 #[cfg(target_arch = "x86_64")]
 pub mod rand;

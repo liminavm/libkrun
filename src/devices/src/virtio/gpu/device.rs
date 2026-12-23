@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 #[cfg(target_os = "macos")]
 use crossbeam_channel::Sender;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
+use utils::map_buf::MapBuf;
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use vm_memory::{ByteValued, GuestMemoryMmap, GuestRegionMmap};
 
@@ -162,14 +163,14 @@ pub trait GpuReplay: Send {
     /// Serializes the GPU re-creation state (the rutabaga journal, the venus wire journals and
     /// the mapped-blob contents). Call with the vCPUs quiesced. `None` means nothing to save
     /// (software-2D, stock guest, or an empty journal).
-    fn snapshot_gpu(&self) -> Option<Vec<u8>>;
+    fn snapshot_gpu(&self) -> Option<MapBuf>;
 
     /// Stages a GPU snapshot payload for replay. The worker replays it at the next activation —
     /// which on the restore path is the guest thaw's DRIVER_OK, right after the thaw reset
     /// (which would wipe an earlier replay) and before any queue command. Replaying earlier also
     /// deadlocks: the blob-mapping messages it emits are serviced by a VMM thread that only
     /// starts after `build_microvm` returns.
-    fn restore_gpu(&mut self, data: Vec<u8>);
+    fn restore_gpu(&mut self, data: MapBuf);
 }
 
 /// A virtio GPU device. Its worker creates and owns the display context.
@@ -211,7 +212,7 @@ pub struct Gpu<F> {
     resize_pending: Arc<Mutex<VecDeque<DisplayUpdate>>>,
     /// limina M9.3: a staged GPU snapshot payload, set by the restore path and replayed by
     /// the worker on the next activation (after the guest thaw's device reset).
-    pending_restore: Arc<Mutex<Option<Vec<u8>>>>,
+    pending_restore: Arc<Mutex<Option<MapBuf>>>,
     /// limina M9.3: `false` while a staged replay is pending, flipped back by the worker
     /// once the replay finished. `activate` blocks the guest's DRIVER_OK on it so guest
     /// userspace (still frozen during dpm_resume) can't touch blob shmem before the replay
@@ -420,7 +421,7 @@ impl<F: DisplayBackend + 'static> Gpu<F> {
 }
 
 impl<F: DisplayBackend + 'static> GpuReplay for Gpu<F> {
-    fn snapshot_gpu(&self) -> Option<Vec<u8>> {
+    fn snapshot_gpu(&self) -> Option<MapBuf> {
         let tx = self.worker_tx.as_ref()?;
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         tx.send(WorkerCmd::Snapshot { reply: reply_tx }).ok()?;
@@ -428,7 +429,7 @@ impl<F: DisplayBackend + 'static> GpuReplay for Gpu<F> {
         reply_rx.recv().ok().flatten()
     }
 
-    fn restore_gpu(&mut self, data: Vec<u8>) {
+    fn restore_gpu(&mut self, data: MapBuf) {
         *self.pending_restore.lock().unwrap() = Some(data);
         *self.restore_done.0.lock().unwrap() = false;
     }
