@@ -142,38 +142,74 @@ impl JanusBackend {
         })
     }
 
-    /// Writes the TPM's NV out if it changed. The command's response waits for this, so a
-    /// guest never sees a write succeed that a crash could undo.
-    fn persist(&mut self) {
-        let Some(file) = &mut self.file else { return };
+    /// Writes the TPM's NV out if it changed.
+    fn persist(&mut self) -> io::Result<()> {
+        let Some(file) = &mut self.file else {
+            return Ok(());
+        };
         let state = self.tpm.state();
         if file.written == *state {
-            return;
+            return Ok(());
         }
-        if let Err(e) = file.write(&state) {
-            // The guest already has its answer's effect in the TPM's memory; all the device can
-            // do is say, loudly, that it will not outlive this run.
+        file.write(&state).inspect_err(|e| {
             error!(
-                "tpm: writing its state to {} failed: {e}; changes since the last write will \
-                 be lost when the VM stops",
+                "tpm: writing its state to {} failed: {e}",
                 file.path.display()
             );
-        }
+        })
     }
+}
+
+/// `TPM_RC_NV_UNAVAILABLE`: the command may succeed once the NV takes writes again.
+const NV_UNAVAILABLE: [u8; 10] = [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0x09, 0x23];
+
+/// Whether `command` stands even if what it changed in NV cannot be stored. These are what a boot
+/// needs of its TPM, and what is lost with the VM is that it did not shut down in order.
+fn stands_unstored(command: &[u8]) -> bool {
+    const STARTUP: u32 = 0x144;
+    const PCR_EXTEND: u32 = 0x182;
+    const PCR_EVENT: u32 = 0x13c;
+    const SELF_TEST: u32 = 0x143;
+    matches!(
+        word(command, 6),
+        STARTUP | PCR_EXTEND | PCR_EVENT | SELF_TEST
+    )
 }
 
 impl TpmBackend for JanusBackend {
     fn command(&mut self, locality: Locality, command: &[u8]) -> Vec<u8> {
         let locality =
             janus::Locality::new(locality.get()).expect("the device has five localities");
+        // What to go back to should the command's effect turn out not to be storable.
+        let before = self.file.is_some().then(|| self.tpm.snapshot());
         let response = self.tpm.execute(locality, command);
         trace!(
             "tpm: command {:#x} -> {:#x}",
             word(command, 6),
             word(&response, 6)
         );
-        self.persist();
-        response
+        // The response waits for this, so that a guest never sees a write succeed that a crash
+        // could undo.
+        let Err(_) = self.persist() else {
+            return response;
+        };
+        // A failed command keeps its effect: that is the count of failed authorizations, and
+        // taking it back would allow as many guesses as anyone likes. It stays in memory, and the
+        // next command writes it if it can.
+        if word(&response, 6) != 0 || stands_unstored(command) {
+            return response;
+        }
+        let before = before.expect("there is a file");
+        match janus::Janus::resume(Host::new(), &before) {
+            Ok(tpm) => {
+                self.tpm = tpm;
+                NV_UNAVAILABLE.to_vec()
+            }
+            Err(e) => {
+                error!("tpm: its own snapshot does not resume: {e}");
+                response
+            }
+        }
     }
 
     fn init(&mut self) {
@@ -191,8 +227,14 @@ impl TpmBackend for JanusBackend {
         let tpm = janus::Janus::resume(Host::new(), snapshot).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidData, format!("TPM snapshot: {e}"))
         })?;
+        // Stored first: an error leaves both the TPM and its file as they were.
+        if let Some(file) = &mut self.file {
+            let state = tpm.state();
+            if file.written != *state {
+                file.write(&state)?;
+            }
+        }
         self.tpm = tpm;
-        self.persist();
         Ok(())
     }
 }
@@ -291,6 +333,66 @@ mod tests {
         let again = resumed.command(Locality::new(0).unwrap(), &STARTUP);
         assert_eq!(rc(&again), 0x100);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// TPM2_HierarchyChangeAuth of the owner, from `old` to `new`, with a password.
+    fn change_owner_auth(old: &[u8], new: &[u8]) -> Vec<u8> {
+        let sized = |b: &[u8]| {
+            let mut v = (b.len() as u16).to_be_bytes().to_vec();
+            v.extend_from_slice(b);
+            v
+        };
+        let mut auth = 0x4000_0009u32.to_be_bytes().to_vec();
+        auth.extend(sized(&[]));
+        auth.push(0);
+        auth.extend(sized(old));
+        let mut body = 0x129u32.to_be_bytes().to_vec();
+        body.extend(0x4000_0001u32.to_be_bytes());
+        body.extend((auth.len() as u32).to_be_bytes());
+        body.extend(auth);
+        body.extend(sized(new));
+        let mut c = vec![0x80, 0x02];
+        c.extend((body.len() as u32 + 6).to_be_bytes());
+        c.extend(body);
+        c
+    }
+
+    /// A command whose effect cannot be stored has not happened, and says so; what a boot needs
+    /// goes on. Once the disk takes writes again, so does the TPM.
+    #[test]
+    fn a_write_that_cannot_be_stored_is_not_answered_as_done() {
+        let path = scratch("full");
+        let dir = path.parent().unwrap().to_owned();
+        let writable = |yes: bool| {
+            let mode = if yes { 0o700 } else { 0o500 };
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let l = Locality::new(0).unwrap();
+        let mut tpm = JanusBackend::with_state_file(&path, None).unwrap();
+        tpm.init();
+        writable(false);
+        assert_eq!(rc(&tpm.command(l, &STARTUP)), 0, "a boot goes on");
+        let stored = fs::read(&path).unwrap();
+        assert_eq!(rc(&tpm.command(l, &change_owner_auth(b"", b"new"))), 0x923);
+        assert_eq!(fs::read(&path).unwrap(), stored);
+        // The old authorization still holds, in memory as on disk.
+        writable(true);
+        assert_ne!(rc(&tpm.command(l, &change_owner_auth(b"new", b"x"))), 0);
+        assert_eq!(rc(&tpm.command(l, &change_owner_auth(b"", b"new"))), 0);
+        assert_ne!(fs::read(&path).unwrap(), stored);
+
+        // A resume that cannot be stored leaves the TPM as it was.
+        let snapshot = {
+            let mut other = JanusBackend::new(None);
+            other.init();
+            assert_eq!(rc(&other.command(l, &STARTUP)), 0);
+            other.snapshot()
+        };
+        writable(false);
+        assert!(tpm.resume(&snapshot).is_err());
+        writable(true);
+        assert_eq!(rc(&tpm.command(l, &change_owner_auth(b"new", b""))), 0);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn counting(calls: &Arc<std::sync::atomic::AtomicUsize>) -> EkCertifier {
