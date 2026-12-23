@@ -544,6 +544,12 @@ impl RutabagaComponent for VirglRenderer {
         let id = ContextId::new(ctx_id)?;
         self.r
             .with("journal_export", |r| r.journal_export(id))
+            .inspect_err(|_| {
+                error!(
+                    "virglrs: the renderer is dead; ctx {ctx_id} goes into the snapshot without \
+                     its state, and the resumed guest has no 3D"
+                );
+            })
             .ok()
             .flatten()
     }
