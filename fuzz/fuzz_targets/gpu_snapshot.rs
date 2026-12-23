@@ -14,14 +14,14 @@ use devices::virtio::gpu_snapshot::GpuSnapshotPayload;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let Some(payload) = GpuSnapshotPayload::from_bytes(data) else {
+    let Some(payload) = GpuSnapshotPayload::from_bytes(data.into()) else {
         return;
     };
     let once = payload.to_bytes();
-    let again = GpuSnapshotPayload::from_bytes(&once)
+    let again = GpuSnapshotPayload::from_bytes(once[..].into())
         .expect("a payload as the writer writes it must read back");
     assert!(
-        again.to_bytes() == once,
+        again.to_bytes()[..] == once[..],
         "a payload read back from its own encoding encodes differently"
     );
 });

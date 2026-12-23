@@ -358,7 +358,7 @@ impl Vmm {
     /// worker replays it at the guest thaw's re-activation (after the thaw reset, before
     /// any queue command). Returns false only if the VM has no GPU device.
     #[cfg(all(feature = "gpu", target_os = "macos"))]
-    pub fn restore_gpu(&self, data: Vec<u8>) -> bool {
+    pub fn restore_gpu(&self, data: utils::map_buf::MapBuf) -> bool {
         match &self.gpu_device {
             Some(gpu) => {
                 gpu.lock().unwrap().restore_gpu(data);
@@ -861,7 +861,7 @@ impl Vmm {
             gpu
         };
         #[cfg(not(feature = "gpu"))]
-        let gpu: Option<Vec<u8>> = None;
+        let gpu: Option<utils::map_buf::MapBuf> = None;
         // Parked vCPUs stop new requests, not the device threads still serving old ones (a block
         // read landing, a frame from the network proxy, a fence retiring from a renderer thread):
         // any of them writing guest RAM during the dump below tears it. Hold them off until this
@@ -935,7 +935,7 @@ impl Vmm {
             .mem_device
             .as_ref()
             .map(|m| m.lock().unwrap().save_state());
-        let head = snapshot::SnapshotHead {
+        let mut head = snapshot::SnapshotHead {
             vcpus,
             gic,
             gpio,
@@ -966,7 +966,7 @@ impl Vmm {
         let mut regions = self.ram_regions();
         regions.extend(head.hotplug.iter().flat_map(|m| m.plugged.iter().copied()));
         let t0 = std::time::Instant::now();
-        let stats = snapshot::write_streaming(&tmp, &head, &self.guest_memory, &regions)
+        let stats = snapshot::write_streaming(&tmp, &mut head, &self.guest_memory, &regions)
             .map_err(Error::SnapshotIo)?;
         std::fs::rename(&tmp, path).map_err(Error::SnapshotIo)?;
         info!(

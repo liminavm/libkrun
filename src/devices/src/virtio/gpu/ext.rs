@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(target_os = "macos")]
 use crossbeam_channel::{Sender, unbounded};
 #[cfg(target_os = "macos")]
+use utils::map_buf::{MapBuf, SharedBytes};
 use utils::worker_message::WorkerMessage;
 use vm_memory::ByteValued;
 
@@ -371,7 +372,7 @@ struct Export {
 pub type SurfaceShape = virtio_gpu_limina_resp_surface;
 
 /// One arena in an [`ExtSnapshot`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct ArenaSnapshot {
     /// The context that made it, or 0 for one only its export still holds (`arena` is then the
     /// export's resource).
@@ -380,7 +381,41 @@ pub struct ArenaSnapshot {
     pub size: u64,
     pub gpu_base: u64,
     pub window: Option<u64>,
-    pub contents: Vec<u8>,
+    pub contents: ArenaBytes,
+}
+
+/// An arena's bytes: where the arena keeps them, or where a snapshot does.
+pub enum ArenaBytes {
+    /// The arena's own mapping. Read while the worker holds the snapshot it is taking, with the
+    /// guest quiesced and the arena's context drained, so the arena is alive and still.
+    Live(ExtArena),
+    Saved(SharedBytes),
+}
+
+impl std::ops::Deref for ArenaBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            // SAFETY: the embedder keeps `size` bytes mapped at `host_addr` for as long as the
+            // arena lives, which `Live` says it does.
+            ArenaBytes::Live(a) => unsafe {
+                std::slice::from_raw_parts(a.host_addr as *const u8, a.size as usize)
+            },
+            ArenaBytes::Saved(b) => b,
+        }
+    }
+}
+
+impl PartialEq for ArenaBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+
+impl std::fmt::Debug for ArenaBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.len())
+    }
 }
 
 /// One context in an [`ExtSnapshot`].
@@ -394,7 +429,7 @@ pub struct ContextSnapshot {
 
 /// The extension across a snapshot: the device's books, the arenas' contents and each
 /// context's export.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct ExtSnapshot {
     pub contexts: Vec<ContextSnapshot>,
     /// In address order.
@@ -893,7 +928,8 @@ impl ExtState {
     }
 
     /// The extension as a snapshot carries it. Call with the vCPUs quiesced: each context is
-    /// exported, which waits for its committed work, before the arenas' contents are read.
+    /// exported, which waits for its committed work, before the arenas' contents are read. They are
+    /// read where they are when the snapshot is written, so write it before the guest runs again.
     /// Surfaces' rows are the caller's to fill in.
     pub fn snapshot(&self) -> ExtSnapshot {
         let mut s = ExtSnapshot::default();
@@ -926,7 +962,7 @@ impl ExtState {
                     size: a.arena.size,
                     gpu_base: a.arena.gpu_base,
                     window: a.window,
-                    contents: read(&a.arena),
+                    contents: ArenaBytes::Live(a.arena),
                 });
             }
         }
@@ -946,7 +982,7 @@ impl ExtState {
                     size: e.arena.size,
                     gpu_base: e.arena.gpu_base,
                     window: None,
-                    contents: read(&e.arena),
+                    contents: ArenaBytes::Live(e.arena),
                 });
                 (0, resource)
             };
@@ -1138,9 +1174,9 @@ impl ExtState {
 
 const SNAPSHOT_MAGIC: u32 = 0x4c45_5831; // "LEX1"
 
-struct Out(Vec<u8>);
+struct Out<'a>(&'a mut MapBuf);
 
-impl Out {
+impl Out<'_> {
     fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
@@ -1156,14 +1192,19 @@ impl Out {
     }
 }
 
-struct In<'a>(&'a [u8]);
+struct In<'a> {
+    data: &'a SharedBytes,
+    pos: usize,
+}
 
-impl In<'_> {
-    fn take(&mut self, n: usize) -> Option<&[u8]> {
-        (self.0.len() >= n).then(|| {
-            let (a, b) = self.0.split_at(n);
-            self.0 = b;
-            a
+impl<'a> In<'a> {
+    fn left(&self) -> usize {
+        self.data.len() - self.pos
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        (self.left() >= n).then(|| {
+            self.pos += n;
+            &self.data[self.pos - n..self.pos]
         })
     }
     fn u32(&mut self) -> Option<u32> {
@@ -1177,19 +1218,34 @@ impl In<'_> {
         Some((v != u64::MAX).then_some(v))
     }
     fn bytes(&mut self) -> Option<Vec<u8>> {
-        let n = usize::try_from(self.u64()?).ok()?;
+        let n = self.take_len()?;
         Some(self.take(n)?.to_vec())
+    }
+    fn take_len(&mut self) -> Option<usize> {
+        usize::try_from(self.u64()?).ok()
+    }
+    /// [`Self::bytes`], left where they are.
+    fn part(&mut self) -> Option<SharedBytes> {
+        let n = self.take_len()?;
+        self.take(n)?;
+        Some(self.data.part(self.pos - n..self.pos))
     }
     /// A count of items, refused if the rest cannot hold that many of at least `min` bytes.
     fn count(&mut self, min: usize) -> Option<usize> {
         let n = self.u32()? as usize;
-        (n.checked_mul(min)? <= self.0.len()).then_some(n)
+        (n.checked_mul(min)? <= self.left()).then_some(n)
     }
 }
 
 impl ExtSnapshot {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut o = Out(Vec::new());
+    /// What the arenas and the surfaces hold: nearly all of what [`Self::write_to`] writes.
+    pub fn content_len(&self) -> usize {
+        let arenas = self.arenas.iter().map(|a| a.contents.len());
+        arenas.chain(self.made.iter().map(|m| m.3.len())).sum()
+    }
+
+    pub fn write_to(&self, buf: &mut MapBuf) {
+        let mut o = Out(buf);
         o.u32(SNAPSHOT_MAGIC);
         o.u32(self.contexts.len() as u32);
         for c in &self.contexts {
@@ -1243,12 +1299,11 @@ impl ExtSnapshot {
             o.u32(ctx);
             o.u32(resource);
         }
-        o.0
     }
 
     /// `None` for anything malformed.
-    pub fn from_bytes(data: &[u8]) -> Option<Self> {
-        let mut i = In(data);
+    pub fn from_bytes(data: &SharedBytes) -> Option<Self> {
+        let mut i = In { data, pos: 0 };
         if i.u32()? != SNAPSHOT_MAGIC {
             return None;
         }
@@ -1274,7 +1329,7 @@ impl ExtSnapshot {
                 size: i.u64()?,
                 gpu_base: i.u64()?,
                 window: i.opt()?,
-                contents: i.bytes()?,
+                contents: ArenaBytes::Saved(i.part()?),
             });
         }
         for _ in 0..i.count(20)? {
@@ -1297,15 +1352,8 @@ impl ExtSnapshot {
         for _ in 0..i.count(8)? {
             s.held.push((i.u32()?, i.u32()?));
         }
-        i.0.is_empty().then_some(s)
+        (i.left() == 0).then_some(s)
     }
-}
-
-/// An arena's bytes, as its mapping in this process holds them.
-fn read(a: &ExtArena) -> Vec<u8> {
-    // SAFETY: the embedder keeps `size` bytes mapped at `host_addr` for as long as the arena
-    // lives; the guest is quiesced and the arena's context drained.
-    unsafe { std::slice::from_raw_parts(a.host_addr as *const u8, a.size as usize) }.to_vec()
 }
 
 #[cfg(test)]
@@ -1626,10 +1674,12 @@ mod tests {
             "{log:?}"
         );
         assert_eq!(log.last().map(String::as_str), Some("restore done"));
-        let bytes = snap.to_bytes();
+        let mut bytes = MapBuf::with_capacity(0);
+        snap.write_to(&mut bytes);
+        let bytes = SharedBytes::from(bytes);
         assert_eq!(ExtSnapshot::from_bytes(&bytes).as_ref(), Some(&snap));
         for n in [0, 3, bytes.len() / 2, bytes.len() - 1] {
-            assert_eq!(ExtSnapshot::from_bytes(&bytes[..n]), None, "{n}");
+            assert_eq!(ExtSnapshot::from_bytes(&bytes.part(0..n)), None, "{n}");
         }
 
         let again = r.snapshot();

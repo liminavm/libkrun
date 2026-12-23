@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::io;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,7 +21,8 @@ use devices::usb_state::{
 };
 use devices::virtio::MemState;
 use hvf::{VcpuPower, VcpuState};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use utils::map_buf::MapBuf;
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend as _, GuestMemoryMmap};
 
 const MAGIC: &[u8; 8] = b"LIMINAS1";
 // v2 adds the legacy-device (PL061 GPIO) register section after the GIC blob (M9.2 restore wake).
@@ -104,6 +105,35 @@ fn is_all_zero(b: &[u8]) -> bool {
     // hot path of the whole save — this vectorizes, plain bytes don't reliably.)
     let (head, mid, tail) = unsafe { b.align_to::<u128>() };
     head.iter().all(|&x| x == 0) && mid.iter().all(|&x| x == 0) && tail.iter().all(|&x| x == 0)
+}
+
+/// Whether nothing has ever been stored in these bytes of guest RAM, so that they are zeros which no
+/// page holds: memory the guest never used, or gave back.
+///
+/// Reading them would make the pages, and so would writing zeros into them, and a VM suspended or
+/// resumed would hold memory it never had. A page that is compressed or swapped out is not in core
+/// either, and the kernel tells it apart (limina spikes/snapshot-memory, under real pressure).
+fn untouched(mem: &GuestMemoryMmap, gpa: u64, len: usize) -> bool {
+    // SAFETY: sysconf reads a constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let Ok(host) = mem.get_slice(GuestAddress(gpa), len) else {
+        return false;
+    };
+    let host = host.ptr_guard().as_ptr() as usize;
+    let first = host / page * page;
+    let mut pages = vec![0 as libc::c_char; (host + len - first).div_ceil(page)];
+    // SAFETY: the range is guest RAM, mapped for the life of `mem`; one byte per page of it.
+    let rc = unsafe {
+        libc::mincore(
+            first as *const libc::c_void,
+            host + len - first,
+            pages.as_mut_ptr(),
+        )
+    };
+    /// `MINCORE_PAGED_OUT` of `sys/mman.h`, which libc does not name.
+    const PAGED_OUT: libc::c_int = 0x20;
+    let held = (libc::MINCORE_INCORE | PAGED_OUT) as libc::c_char;
+    rc == 0 && pages.iter().all(|&p| p & held == 0)
 }
 
 /// Memory-layout identity of the captured VM. Restore fails closed unless the fresh worker computes an
@@ -275,7 +305,7 @@ pub struct SnapshotHead {
     pub devices: Vec<DeviceTransportState>,
     /// v5: the GPU re-creation section ('LGPU' payload from the GPU worker), if the VM had a
     /// venus renderer with recorded state. `None` = nothing to replay (software-2D / stock guest).
-    pub gpu: Option<Vec<u8>>,
+    pub gpu: Option<MapBuf>,
     /// v7: the emulated xHCI USB controller's host-side state, restored into the fresh
     /// controller before the guest resumes so its USB devices survive the suspend transparently.
     /// `None` when the VM has no USB controller.
@@ -416,7 +446,7 @@ fn encode_head_as(head: &SnapshotHead, version: u32) -> Vec<u8> {
     // when lz4 would not shrink it (tiny payloads).
     match &head.gpu {
         Some(g) => {
-            let mut buf = vec![0u8; lz4_flex::block::get_maximum_output_size(g.len())];
+            let mut buf = MapBuf::zeroed(lz4_flex::block::get_maximum_output_size(g.len()));
             match lz4_flex::block::compress_into(g, &mut buf) {
                 Ok(n) if n < g.len() => {
                     v.push(2);
@@ -601,16 +631,20 @@ struct Frame {
     off: u64,
     kind: u8,
     crc: u32,
-    data: Vec<u8>,
+    /// Of its own mapping: frames come in every size, and the heap would keep each it is given back.
+    data: MapBuf,
 }
 
 /// Serialize a snapshot to `path`: the head (+ its CRC32), then each RAM region as chunked frames
 /// produced by a worker pool reading `mem` directly — no whole-RAM intermediate copy. `regions` is
 /// the caller's (gpa, len) list (the GPU/fs SHM window already excluded). vCPUs must be parked:
 /// the workers read live guest memory.
+///
+/// The head's GPU section is taken once it is encoded: it runs to hundreds of MB, and the RAM
+/// follows it into a VM that already holds all of its own.
 pub fn write_streaming(
     path: &Path,
-    head: &SnapshotHead,
+    head: &mut SnapshotHead,
     mem: &GuestMemoryMmap,
     regions: &[(u64, u64)],
 ) -> io::Result<SaveStats> {
@@ -632,6 +666,7 @@ pub fn write_streaming(
     let mut out = io::BufWriter::with_capacity(4 << 20, file);
     let t = Instant::now();
     let mut hv = encode_head(head);
+    head.gpu = None;
     let hcrc = crc32(&hv);
     put_u32(&mut hv, hcrc);
     put_u32(&mut hv, regions.len() as u32);
@@ -645,6 +680,7 @@ pub fn write_streaming(
         write: t.elapsed(),
         ..Default::default()
     };
+    drop(hv);
     let work_ns = AtomicU64::new(0);
     let stall_ns = AtomicU64::new(0);
     let workers = ram_workers();
@@ -662,7 +698,7 @@ pub fn write_streaming(
 
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| -> io::Result<()> {
-            let (tx, rx) = sync_channel::<io::Result<Frame>>(workers * 4);
+            let (tx, rx) = sync_channel::<io::Result<Frame>>(workers);
             for _ in 0..workers {
                 let tx = tx.clone();
                 let next = &next;
@@ -686,6 +722,15 @@ pub fn write_streaming(
                         let off = idx as u64 * CHUNK_SIZE as u64;
                         let clen = (len - off).min(CHUNK_SIZE as u64) as usize;
                         let res = (|| -> io::Result<Frame> {
+                            let empty = || Frame {
+                                off,
+                                kind: FRAME_ZERO,
+                                crc: 0,
+                                data: MapBuf::with_capacity(0),
+                            };
+                            if untouched(mem, gpa + off, clen) {
+                                return Ok(empty());
+                            }
                             mem.read_slice(&mut inbuf[..clen], GuestAddress(gpa + off))
                                 .map_err(|e| {
                                     io::Error::other(format!(
@@ -694,19 +739,14 @@ pub fn write_streaming(
                                     ))
                                 })?;
                             if is_all_zero(&inbuf[..clen]) {
-                                return Ok(Frame {
-                                    off,
-                                    kind: FRAME_ZERO,
-                                    crc: 0,
-                                    data: Vec::new(),
-                                });
+                                return Ok(empty());
                             }
                             let n = lz4_flex::block::compress_into(&inbuf[..clen], &mut outbuf)
                                 .map_err(|e| io::Error::other(format!("snapshot: lz4: {e}")))?;
                             let (kind, data) = if n < clen {
-                                (FRAME_LZ4, outbuf[..n].to_vec())
+                                (FRAME_LZ4, MapBuf::from(&outbuf[..n]))
                             } else {
-                                (FRAME_RAW, inbuf[..clen].to_vec())
+                                (FRAME_RAW, MapBuf::from(&inbuf[..clen]))
                             };
                             let crc = crc32(&data);
                             Ok(Frame {
@@ -903,13 +943,12 @@ fn decode_vcpu(r: &mut Reader) -> io::Result<VcpuState> {
     })
 }
 
-/// A snapshot file read into memory by a background thread, readable as it lands.
+/// A snapshot's leading bytes, read into memory by a background thread and readable as they land:
+/// the head, whose length only parsing it tells.
 ///
-/// A cold resume used to read the whole multi-GB file and only then start on it. Now the head
-/// parse (with the GPU section's decompress) and the RAM apply each wait only for the bytes they
-/// need, so the file's IO overlaps all of them. The read itself stays one sequential stream: that
-/// already runs at the SSD's rate, and mapping the file instead was measured and rejected (the
-/// apply pool faulted it in with small synchronous reads; see spikes/suspend-perf).
+/// The read keeps [`HEAD_AHEAD`] in front of the furthest byte asked for, so it runs on under the
+/// parse and stops soon after it. The buffer has room for the whole file, and only what is read
+/// costs memory.
 ///
 /// The buffer is written only by the reader thread and only past `filled`, and every slice handed
 /// out lies below `filled`, so no reader ever aliases bytes still being written. The reader
@@ -919,11 +958,22 @@ struct StreamedFile {
     len: usize,
     /// How many leading bytes have landed. Only grows.
     filled: AtomicUsize,
-    /// Why the reader stopped short, once it has. Also the mutex `landed` waits under.
-    failure: Mutex<Option<(io::ErrorKind, String)>>,
-    landed: std::sync::Condvar,
-    /// Set when the snapshot is dropped before its read finished: the reader stops early.
-    cancel: std::sync::atomic::AtomicBool,
+    want: Mutex<Want>,
+    /// Signalled when bytes land, when more are wanted, and when the read ends early.
+    moved: std::sync::Condvar,
+}
+
+/// How far past what the head parse has asked for its reader goes.
+const HEAD_AHEAD: usize = 32 << 20;
+
+#[derive(Default)]
+struct Want {
+    /// The furthest byte anything has waited for.
+    end: usize,
+    /// Why the reader stopped short, once it has.
+    failure: Option<(io::ErrorKind, String)>,
+    /// Set once the head is parsed, or given up on: the reader stops.
+    cancel: bool,
 }
 
 // SAFETY: the raw buffer is shared by the rules above; everything else is already Sync.
@@ -931,50 +981,69 @@ unsafe impl Send for StreamedFile {}
 unsafe impl Sync for StreamedFile {}
 
 impl StreamedFile {
+    fn sized(len: usize, filled: usize) -> io::Result<Self> {
+        // SAFETY: a fresh mapping, whose pages stay untouched until the read writes each once.
+        // Its own and not the heap's, for the reason `utils::map_buf` gives.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len.max(1),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(StreamedFile {
+            ptr: ptr.cast(),
+            len,
+            filled: AtomicUsize::new(filled),
+            want: Mutex::default(),
+            moved: std::sync::Condvar::new(),
+        })
+    }
+
     fn open(path: &Path) -> io::Result<std::sync::Arc<Self>> {
         let mut file = fs::File::open(path)?;
         let len = usize::try_from(file.metadata()?.len())
             .map_err(|_| corrupt("snapshot larger than the address space"))?;
-        // Zeroed via calloc, so these are untouched zero pages until the read writes each once.
-        let ptr = Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8;
-        let sf = std::sync::Arc::new(StreamedFile {
-            ptr,
-            len,
-            filled: AtomicUsize::new(0),
-            failure: Mutex::new(None),
-            landed: std::sync::Condvar::new(),
-            cancel: std::sync::atomic::AtomicBool::new(false),
-        });
+        let sf = std::sync::Arc::new(Self::sized(len, 0)?);
         let bg = sf.clone();
         std::thread::Builder::new()
-            .name("snapshot-read".into())
+            .name("snapshot-head".into())
             .spawn(move || bg.fill(&mut file))?;
         Ok(sf)
     }
 
     /// A file whose bytes are all in memory already: no reader thread, nothing left to land.
     #[cfg(any(test, fuzzing))]
-    fn landed(buf: Vec<u8>) -> std::sync::Arc<Self> {
-        let len = buf.len();
-        std::sync::Arc::new(StreamedFile {
-            ptr: Box::into_raw(buf.into_boxed_slice()) as *mut u8,
-            len,
-            filled: AtomicUsize::new(len),
-            failure: Mutex::new(None),
-            landed: std::sync::Condvar::new(),
-            cancel: std::sync::atomic::AtomicBool::new(false),
-        })
+    fn landed(buf: &[u8]) -> std::sync::Arc<Self> {
+        let sf = Self::sized(buf.len(), buf.len()).expect("a mapping for the bytes");
+        // SAFETY: the mapping holds `buf.len()` bytes and nothing else has seen it yet.
+        unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), sf.ptr, buf.len()) };
+        std::sync::Arc::new(sf)
     }
 
     fn fill(&self, file: &mut fs::File) {
-        use std::io::Read as _;
         const READ_CHUNK: usize = 8 << 20;
         let mut at = 0;
         while at < self.len {
-            if self.cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let n = (self.len - at).min(READ_CHUNK);
+            let limit = {
+                let mut w = self.want.lock().unwrap();
+                loop {
+                    if w.cancel {
+                        return;
+                    }
+                    if at < w.end + HEAD_AHEAD {
+                        break (w.end + HEAD_AHEAD).min(self.len);
+                    }
+                    w = self.moved.wait(w).unwrap();
+                }
+            };
+            let n = (limit - at).min(READ_CHUNK);
             // SAFETY: `at..at + n` is past `filled`, so no slice of it has been handed out.
             let dst = unsafe { std::slice::from_raw_parts_mut(self.ptr.add(at), n) };
             match file.read(dst) {
@@ -985,8 +1054,8 @@ impl StreamedFile {
                     at += k;
                     self.filled.store(at, Ordering::Release);
                     // Taken so a waiter between its check and its wait cannot miss this.
-                    let _g = self.failure.lock().unwrap();
-                    self.landed.notify_all();
+                    let _w = self.want.lock().unwrap();
+                    self.moved.notify_all();
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return self.fail(e.kind(), e.to_string()),
@@ -995,8 +1064,14 @@ impl StreamedFile {
     }
 
     fn fail(&self, kind: io::ErrorKind, msg: String) {
-        *self.failure.lock().unwrap() = Some((kind, format!("snapshot read: {msg}")));
-        self.landed.notify_all();
+        self.want.lock().unwrap().failure = Some((kind, format!("snapshot read: {msg}")));
+        self.moved.notify_all();
+    }
+
+    /// Nothing more will be asked for.
+    fn cancel(&self) {
+        self.want.lock().unwrap().cancel = true;
+        self.moved.notify_all();
     }
 
     /// Block until the first `end` bytes have landed.
@@ -1007,15 +1082,19 @@ impl StreamedFile {
         if self.filled.load(Ordering::Acquire) >= end {
             return Ok(());
         }
-        let mut failure = self.failure.lock().unwrap();
+        let mut w = self.want.lock().unwrap();
+        if w.end < end {
+            w.end = end;
+            self.moved.notify_all();
+        }
         loop {
             if self.filled.load(Ordering::Acquire) >= end {
                 return Ok(());
             }
-            if let Some((kind, msg)) = &*failure {
+            if let Some((kind, msg)) = &w.failure {
                 return Err(io::Error::new(*kind, msg.clone()));
             }
-            failure = self.landed.wait(failure).unwrap();
+            w = self.moved.wait(w).unwrap();
         }
     }
 
@@ -1025,37 +1104,155 @@ impl StreamedFile {
         // SAFETY: landed bytes below `filled` are never written again.
         unsafe { std::slice::from_raw_parts(self.ptr.add(off), n) }
     }
-
-    /// The whole file, once it has all landed.
-    #[cfg(test)]
-    fn all(&self) -> io::Result<&[u8]> {
-        self.wait_for(self.len)?;
-        Ok(self.slice(0, self.len))
-    }
 }
 
 impl Drop for StreamedFile {
     fn drop(&mut self) {
-        // SAFETY: the allocation `open` made; the reader thread's Arc is gone, so nothing else
-        // can touch it.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.len)) });
+        // SAFETY: the mapping `sized` made; the reader thread's Arc is gone, so nothing else can
+        // touch it.
+        unsafe { libc::munmap(self.ptr.cast(), self.len.max(1)) };
     }
 }
 
-/// A parsed-and-verified snapshot head, plus the file still streaming in behind it, from which
-/// [`Self::apply_ram`] applies the RAM frames straight into guest memory as they land.
+/// How many frames of a snapshot are in memory at once, [`CHUNK_SIZE`] each at most: enough for
+/// every worker to have one and another waiting.
+fn frame_buffers() -> usize {
+    ram_workers() * 2 + 4
+}
+
+/// One RAM frame as stored in the file, checked against its region but not yet against its CRC.
+struct StoredFrame {
+    gpa: u64,
+    ulen: usize,
+    kind: u8,
+    crc: u32,
+    buf: MapBuf,
+    /// How much of `buf` is the frame's.
+    len: usize,
+}
+
+/// The RAM section, read frame by frame on a thread of its own from the moment the head is known
+/// to be sound, so that a cold resume's IO overlaps the rest of the restore.
+///
+/// The frames pass through [`frame_buffers`] buffers, handed back once used: a VM resuming never
+/// holds its snapshot beside the RAM the snapshot fills. Reused and not made afresh, because
+/// mapping and unmapping each one stalls the pool, which is faulting guest RAM in at the time.
+struct FrameStream {
+    frames: crossbeam_channel::Receiver<io::Result<StoredFrame>>,
+    spent: crossbeam_channel::Sender<MapBuf>,
+}
+
+impl FrameStream {
+    /// Read `src`, which is at the RAM section. The reader stops when the stream is dropped.
+    fn start(src: impl io::Read + Send + 'static) -> io::Result<Self> {
+        let (tx, frames) = crossbeam_channel::bounded(frame_buffers());
+        let (spent, back) = crossbeam_channel::unbounded();
+        std::thread::Builder::new()
+            .name("snapshot-read".into())
+            .spawn(move || {
+                let mut made = 0;
+                let buffer = || {
+                    if made < frame_buffers() && back.is_empty() {
+                        made += 1;
+                        return Some(MapBuf::zeroed(CHUNK_SIZE));
+                    }
+                    back.recv().ok()
+                };
+                let src = io::BufReader::with_capacity(64 << 10, src);
+                if let Err(e) = read_frames(src, buffer, |f| tx.send(Ok(f)).is_ok()) {
+                    let _ = tx.send(Err(e));
+                }
+            })?;
+        Ok(FrameStream { frames, spent })
+    }
+}
+
+/// Read the RAM section from `src`: each frame into a buffer from `buffer`, and on to `emit`. Ends
+/// early, and well, when either has nobody left on the other side.
+fn read_frames(
+    mut src: impl io::Read,
+    mut buffer: impl FnMut() -> Option<MapBuf>,
+    mut emit: impl FnMut(StoredFrame) -> bool,
+) -> io::Result<()> {
+    fn fixed<const N: usize>(src: &mut impl io::Read) -> io::Result<[u8; N]> {
+        let mut b = [0; N];
+        src.read_exact(&mut b).map_err(short)?;
+        Ok(b)
+    }
+    fn short(e: io::Error) -> io::Error {
+        match e.kind() {
+            io::ErrorKind::UnexpectedEof => corrupt("truncated"),
+            kind => io::Error::new(kind, format!("snapshot read: {e}")),
+        }
+    }
+    let region_count = u32::from_le_bytes(fixed(&mut src)?);
+    for _ in 0..region_count {
+        let gpa = u64::from_le_bytes(fixed(&mut src)?);
+        let len = u64::from_le_bytes(fixed(&mut src)?);
+        let chunk = u32::from_le_bytes(fixed(&mut src)?) as u64;
+        let nframes = u32::from_le_bytes(fixed(&mut src)?);
+        if gpa.checked_add(len).is_none() {
+            return Err(corrupt("region past the top of the address space"));
+        }
+        // Every frame is sized by the chunk, and every version this reads writes CHUNK_SIZE, which
+        // is what the buffers hold: anything larger is corruption.
+        if chunk == 0 || chunk > CHUNK_SIZE as u64 {
+            return Err(corrupt("implausible chunk size"));
+        }
+        if nframes as u64 != len.div_ceil(chunk) {
+            return Err(corrupt("frame count does not cover the region"));
+        }
+        for _ in 0..nframes {
+            let off = u64::from_le_bytes(fixed(&mut src)?);
+            let [kind] = fixed(&mut src)?;
+            if off >= len || off % chunk != 0 {
+                return Err(corrupt("frame offset out of range"));
+            }
+            let ulen = (len - off).min(chunk) as usize;
+            let mut frame = StoredFrame {
+                gpa: gpa + off,
+                ulen,
+                kind,
+                crc: 0,
+                buf: MapBuf::with_capacity(0),
+                len: 0,
+            };
+            match kind {
+                FRAME_ZERO => {}
+                FRAME_LZ4 | FRAME_RAW => {
+                    frame.crc = u32::from_le_bytes(fixed(&mut src)?);
+                    let stored = u64::from_le_bytes(fixed(&mut src)?);
+                    // The writer stores a chunk raw when lz4 would not make it smaller.
+                    if stored > ulen as u64 {
+                        return Err(corrupt("frame larger than its chunk"));
+                    }
+                    frame.len = stored as usize;
+                    let Some(buf) = buffer() else { return Ok(()) };
+                    frame.buf = buf;
+                    src.read_exact(&mut frame.buf[..frame.len]).map_err(short)?;
+                }
+                _ => return Err(corrupt("bad frame kind")),
+            }
+            if !emit(frame) {
+                return Ok(());
+            }
+        }
+    }
+    match src.read(&mut [0])? {
+        0 => Ok(()),
+        _ => Err(corrupt("trailing garbage after RAM section")),
+    }
+}
+
+/// A parsed-and-verified snapshot head, plus the RAM section still streaming in behind it, which
+/// [`Self::apply_ram`] applies straight into guest memory.
 pub struct SnapshotFile {
     pub head: SnapshotHead,
-    raw: std::sync::Arc<StreamedFile>,
-    /// Byte offset of the RAM section (the u32 region count) within `raw`.
+    /// Taken by the apply.
+    ram: Mutex<Option<FrameStream>>,
+    /// Byte offset of the RAM section (the u32 region count) within the file.
+    #[cfg(test)]
     ram_off: usize,
-}
-
-impl Drop for SnapshotFile {
-    fn drop(&mut self) {
-        // Nothing will read the rest; let the reader stop instead of finishing a multi-GB read.
-        self.raw.cancel.store(true, Ordering::Relaxed);
-    }
 }
 
 /// Restore-side counters, for the operator-visible summary log line.
@@ -1071,62 +1268,43 @@ pub struct ApplyStats {
     pub store: std::time::Duration,
 }
 
-/// One parsed RAM frame, referencing its stored bytes inside `SnapshotFile::raw`.
-struct FrameRef {
-    gpa: u64,
-    ulen: usize,
-    kind: u8,
-    crc: u32,
-    data_off: usize,
-    data_len: usize,
-}
-
 impl SnapshotFile {
-    /// Decompress every RAM frame into `mem` (holes are written as zeros — the fresh worker
-    /// already wrote a boot payload + FDT into RAM, which the snapshot must fully overwrite).
+    /// Decompress every RAM frame into `mem`. Holes are written as zeros where RAM holds anything:
+    /// the fresh worker already wrote a boot payload + FDT into it, which the snapshot must fully
+    /// overwrite.
     /// Parallel across a worker pool; frames target disjoint ranges. Fails closed on any frame
     /// CRC/shape mismatch or an out-of-range write.
+    ///
+    /// Once: the frames are let go of as they are applied.
     pub fn apply_ram(&self, mem: &GuestMemoryMmap) -> io::Result<ApplyStats> {
         use std::time::{Duration, Instant};
-        let workers = ram_workers();
-        let mut stats = ApplyStats::default();
+        let Some(FrameStream { frames, spent }) = self.ram.lock().unwrap().take() else {
+            return Err(io::Error::other("snapshot: its RAM was applied already"));
+        };
         let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
-        let failed = || first_err.lock().unwrap().is_some();
         let decode_ns = std::sync::atomic::AtomicU64::new(0);
         let store_ns = std::sync::atomic::AtomicU64::new(0);
-        // This thread walks the frame index while the file is still landing, and hands each
-        // frame to the pool as soon as its bytes are in, so a cold resume's IO overlaps the
-        // decompress rather than preceding it. It follows that RAM is written before the whole
-        // file has been validated — as a frame failing its CRC always could — and a failed
-        // apply fails the restore, whose worker then exits with the memory it wrote.
-        let (tx, rx) = crossbeam_channel::bounded::<FrameRef>(workers * 4);
+        let totals = Mutex::new(ApplyStats::default());
+        let zeros = &MapBuf::zeroed(CHUNK_SIZE);
+        // RAM is written before the whole file has been validated, as a frame failing its CRC
+        // always could: a failed apply fails the restore, whose worker then exits with the memory
+        // it wrote.
         std::thread::scope(|s| {
-            for _ in 0..workers {
-                let rx = rx.clone();
-                let first_err = &first_err;
-                let raw = &*self.raw;
+            for _ in 0..ram_workers() {
+                let (frames, spent) = (frames.clone(), spent.clone());
+                let (first_err, totals) = (&first_err, &totals);
                 let (decode_ns, store_ns) = (&decode_ns, &store_ns);
                 s.spawn(move || {
-                    let mut outbuf: Vec<u8> = Vec::new();
-                    let mut zeros: Vec<u8> = Vec::new();
+                    let mut outbuf = MapBuf::zeroed(CHUNK_SIZE);
                     let (mut decode, mut store) = (Duration::ZERO, Duration::ZERO);
-                    // Drains to the end even after a failure, so the walk never blocks on a
-                    // full channel nobody is emptying.
-                    for f in rx.iter() {
+                    let mut mine = ApplyStats::default();
+                    for f in frames.iter() {
                         if first_err.lock().unwrap().is_some() {
-                            continue;
-                        }
-                        let buf = if f.kind == FRAME_ZERO {
-                            &mut zeros
-                        } else {
-                            &mut outbuf
-                        };
-                        if buf.len() < f.ulen {
-                            buf.resize(f.ulen, 0);
+                            break; // the last worker out stops the reader
                         }
                         let t = Instant::now();
                         // Ok(time spent storing into guest RAM).
-                        let res = (|| -> io::Result<Duration> {
+                        let res = f.and_then(|f| {
                             let write = |buf: &[u8]| -> io::Result<Duration> {
                                 let t = Instant::now();
                                 mem.write_slice(buf, GuestAddress(f.gpa)).map_err(|e| {
@@ -1137,28 +1315,38 @@ impl SnapshotFile {
                                 })?;
                                 Ok(t.elapsed())
                             };
+                            mine.ram_bytes += f.ulen as u64;
                             if f.kind == FRAME_ZERO {
+                                mine.zero_frames += 1;
+                                if untouched(mem, f.gpa, f.ulen) {
+                                    return Ok(Duration::ZERO);
+                                }
                                 return write(&zeros[..f.ulen]);
                             }
-                            let data = raw.slice(f.data_off, f.data_len);
+                            mine.data_frames += 1;
+                            let data = &f.buf[..f.len];
                             if crc32(data) != f.crc && !cfg!(fuzzing) {
                                 return Err(corrupt("frame CRC mismatch"));
                             }
-                            if f.kind == FRAME_RAW {
+                            let stored = if f.kind == FRAME_RAW {
                                 if data.len() != f.ulen {
                                     return Err(corrupt("raw frame length mismatch"));
                                 }
-                                return write(data);
-                            }
-                            let n = lz4_flex::block::decompress_into(data, &mut outbuf[..f.ulen])
-                                .map_err(|e| {
-                                corrupt(&format!("frame decompress failed: {e}"))
-                            })?;
-                            if n != f.ulen {
-                                return Err(corrupt("frame decompressed size mismatch"));
-                            }
-                            write(&outbuf[..f.ulen])
-                        })();
+                                write(data)?
+                            } else {
+                                let n =
+                                    lz4_flex::block::decompress_into(data, &mut outbuf[..f.ulen])
+                                        .map_err(|e| {
+                                        corrupt(&format!("frame decompress failed: {e}"))
+                                    })?;
+                                if n != f.ulen {
+                                    return Err(corrupt("frame decompressed size mismatch"));
+                                }
+                                write(&outbuf[..f.ulen])?
+                            };
+                            let _ = spent.send(f.buf);
+                            Ok(stored)
+                        });
                         let busy = t.elapsed();
                         match res {
                             Ok(st) => {
@@ -1167,84 +1355,22 @@ impl SnapshotFile {
                             }
                             Err(e) => {
                                 first_err.lock().unwrap().get_or_insert(e);
+                                break;
                             }
                         }
                     }
                     decode_ns.fetch_add(decode.as_nanos() as u64, Ordering::Relaxed);
                     store_ns.fetch_add(store.as_nanos() as u64, Ordering::Relaxed);
+                    let mut all = totals.lock().unwrap();
+                    all.ram_bytes += mine.ram_bytes;
+                    all.zero_frames += mine.zero_frames;
+                    all.data_frames += mine.data_frames;
                 });
             }
-            drop(rx);
-            let walk = (|| -> io::Result<()> {
-                let mut r = Reader::file(&self.raw, self.ram_off);
-                let region_count = r.u32()? as usize;
-                for _ in 0..region_count {
-                    let gpa = r.u64()?;
-                    let len = r.u64()?;
-                    let chunk = r.u32()? as u64;
-                    let nframes = r.u32()? as usize;
-                    if gpa.checked_add(len).is_none() {
-                        return Err(corrupt("region past the top of the address space"));
-                    }
-                    // Every frame is sized by the chunk, and every version this reads writes
-                    // CHUNK_SIZE: anything larger is corruption that would size each worker's
-                    // buffer before the write into RAM could refuse it.
-                    if chunk == 0 || chunk > CHUNK_SIZE as u64 {
-                        return Err(corrupt("implausible chunk size"));
-                    }
-                    if nframes as u64 != len.div_ceil(chunk) {
-                        return Err(corrupt("frame count does not cover the region"));
-                    }
-                    stats.ram_bytes += len;
-                    for _ in 0..nframes {
-                        let off = r.u64()?;
-                        let kind = r.u8()?;
-                        if off >= len || off % chunk != 0 {
-                            return Err(corrupt("frame offset out of range"));
-                        }
-                        let ulen = (len - off).min(chunk) as usize;
-                        let (crc, data_off, data_len) = match kind {
-                            FRAME_ZERO => (0, 0, 0),
-                            FRAME_LZ4 | FRAME_RAW => {
-                                let crc = r.u32()?;
-                                let dlen = r.u64()? as usize;
-                                let start = r.pos;
-                                r.take(dlen)?;
-                                (crc, start, dlen)
-                            }
-                            _ => return Err(corrupt("bad frame kind")),
-                        };
-                        if kind == FRAME_ZERO {
-                            stats.zero_frames += 1;
-                        } else {
-                            stats.data_frames += 1;
-                        }
-                        if failed()
-                            || tx
-                                .send(FrameRef {
-                                    gpa: gpa + off,
-                                    ulen,
-                                    kind,
-                                    crc,
-                                    data_off,
-                                    data_len,
-                                })
-                                .is_err()
-                        {
-                            return Ok(()); // a worker failed; its error is the one to report
-                        }
-                    }
-                }
-                if r.pos != self.raw.len {
-                    return Err(corrupt("trailing garbage after RAM section"));
-                }
-                Ok(())
-            })();
-            drop(tx);
-            if let Err(e) = walk {
-                first_err.lock().unwrap().get_or_insert(e);
-            }
+            // The workers' are the only ones left: the reader ends with them, and they with it.
+            drop((frames, spent));
         });
+        let mut stats = totals.into_inner().unwrap();
         stats.decode = Duration::from_nanos(decode_ns.into_inner());
         stats.store = Duration::from_nanos(store_ns.into_inner());
         match first_err.into_inner().unwrap() {
@@ -1404,13 +1530,22 @@ fn decode_usb(r: &mut Reader) -> io::Result<XhciState> {
 /// Read + verify a snapshot's head from `path` (magic, version, head CRC). The RAM frames are
 /// verified per-frame when [`SnapshotFile::apply_ram`] runs.
 pub fn read(path: &Path) -> io::Result<SnapshotFile> {
-    parse(StreamedFile::open(path)?)
+    parse(StreamedFile::open(path)?, |ram_off| {
+        use std::io::Seek as _;
+        let mut file = fs::File::open(path)?;
+        file.seek(io::SeekFrom::Start(ram_off as u64))?;
+        FrameStream::start(file)
+    })
 }
 
-/// [`read`] over bytes already in memory, for the fuzz targets.
-#[cfg(fuzzing)]
+/// [`read`] over bytes already in memory, for the fuzz targets and the tests.
+#[cfg(any(test, fuzzing))]
 pub fn read_bytes(buf: Vec<u8>) -> io::Result<SnapshotFile> {
-    parse(StreamedFile::landed(buf))
+    parse(StreamedFile::landed(&buf), |ram_off| {
+        let mut src = io::Cursor::new(buf);
+        src.set_position(ram_off as u64);
+        FrameStream::start(src)
+    })
 }
 
 /// The head as [`write_streaming`] writes it, CRC included, for the fuzz targets' round trip.
@@ -1422,11 +1557,24 @@ pub fn encode_head_for_fuzzing(head: &SnapshotHead) -> Vec<u8> {
     v
 }
 
-fn parse(raw: std::sync::Arc<StreamedFile>) -> io::Result<SnapshotFile> {
+/// Parse the head in `raw`, and have `ram` start on the RAM section behind it.
+fn parse(
+    raw: std::sync::Arc<StreamedFile>,
+    ram: impl FnOnce(usize) -> io::Result<FrameStream>,
+) -> io::Result<SnapshotFile> {
+    let snap = parse_head(&raw, ram);
+    raw.cancel();
+    snap
+}
+
+fn parse_head(
+    raw: &StreamedFile,
+    ram: impl FnOnce(usize) -> io::Result<FrameStream>,
+) -> io::Result<SnapshotFile> {
     if raw.len < 16 {
         return Err(corrupt("too small"));
     }
-    let mut r = Reader::file(&raw, 0);
+    let mut r = Reader::file(raw, 0);
     if r.take(8)? != MAGIC {
         return Err(corrupt("bad magic"));
     }
@@ -1505,24 +1653,23 @@ fn parse(raw: std::sync::Arc<StreamedFile>) -> io::Result<SnapshotFile> {
         });
     }
     // v5 GPU re-creation section (v6: kind 2 = lz4 with uncompressed-size prefix).
+    // Decompressed below, once the RAM section is being read.
     let gpu = match r.u8()? {
         0 => None,
-        1 => Some(r.bytes()?),
+        1 => {
+            let n = r.u64()? as usize;
+            Some((r.take(n)?, None))
+        }
         2 => {
             let ulen = r.u64()? as usize;
-            let comp = r.bytes()?;
-            // lz4's max ratio is 255:1 — a larger claimed size is corruption, not data (and would
-            // otherwise drive a huge allocation before the head CRC is checked below).
+            let n = r.u64()? as usize;
+            let comp = r.take(n)?;
+            // lz4's max ratio is 255:1: a larger claimed size is corruption, not data, and would
+            // drive a huge allocation.
             if ulen > comp.len().saturating_mul(256) {
                 return Err(corrupt("gpu section size implausible"));
             }
-            let mut out = vec![0u8; ulen];
-            let n = lz4_flex::block::decompress_into(&comp, &mut out)
-                .map_err(|e| corrupt(&format!("gpu section decompress failed: {e}")))?;
-            if n != ulen {
-                return Err(corrupt("gpu section decompressed size mismatch"));
-            }
-            Some(out)
+            Some((comp, Some(ulen)))
         }
         _ => return Err(corrupt("bad gpu presence byte")),
     };
@@ -1615,6 +1762,20 @@ fn parse(raw: std::sync::Arc<StreamedFile>) -> io::Result<SnapshotFile> {
         return Err(corrupt("head CRC mismatch"));
     }
     let ram_off = r.pos;
+    let ram = ram(ram_off)?;
+    let gpu = match gpu {
+        None => None,
+        Some((bytes, None)) => Some(bytes.into()),
+        Some((comp, Some(ulen))) => {
+            let mut out = MapBuf::zeroed(ulen);
+            let n = lz4_flex::block::decompress_into(comp, &mut out)
+                .map_err(|e| corrupt(&format!("gpu section decompress failed: {e}")))?;
+            if n != ulen {
+                return Err(corrupt("gpu section decompressed size mismatch"));
+            }
+            Some(out)
+        }
+    };
     Ok(SnapshotFile {
         head: SnapshotHead {
             vcpus,
@@ -1629,7 +1790,8 @@ fn parse(raw: std::sync::Arc<StreamedFile>) -> io::Result<SnapshotFile> {
             tpm,
             hotplug,
         },
-        raw,
+        ram: Mutex::new(Some(ram)),
+        #[cfg(test)]
         ram_off,
     })
 }
@@ -1827,7 +1989,7 @@ mod tests {
             }),
             layout: sample_layout(),
             devices: vec![sample_gpu_device()],
-            gpu: Some(vec![0x4c, 0x47, 0x50, 0x55, 9, 9]),
+            gpu: Some([0x4c, 0x47, 0x50, 0x55, 9, 9][..].into()),
             usb: Some(sample_usb()),
             slots: Some(windowed_slots()),
             fingerprints: Some(windowed_fingerprints()),
@@ -1930,7 +2092,7 @@ mod tests {
         let crc = crc32(&v);
         put_u32(&mut v, crc);
         put_u32(&mut v, 0); // no RAM regions
-        let file = parse(StreamedFile::landed(v)).expect("a v11 head reads");
+        let file = read_bytes(v).expect("a v11 head reads");
         assert_eq!(file.head.tpm, sample_head().tpm);
         assert_eq!(file.head.hotplug, None);
     }
@@ -1942,7 +2104,7 @@ mod tests {
         let crc = crc32(&v);
         put_u32(&mut v, crc);
         put_u32(&mut v, 0); // no RAM regions
-        let file = parse(StreamedFile::landed(v)).expect("a v10 head reads");
+        let file = read_bytes(v).expect("a v10 head reads");
         assert_eq!(file.head.fingerprints, Some(windowed_fingerprints()));
         assert_eq!(file.head.tpm, None);
     }
@@ -1954,7 +2116,7 @@ mod tests {
         let crc = crc32(&v);
         put_u32(&mut v, crc);
         put_u32(&mut v, 0); // no RAM regions
-        let file = parse(StreamedFile::landed(v)).expect("a v9 head reads");
+        let file = read_bytes(v).expect("a v9 head reads");
         assert_eq!(file.head.slots, Some(windowed_slots()));
         assert_eq!(file.head.fingerprints, None);
     }
@@ -1992,7 +2154,7 @@ mod tests {
     fn write_sample(path: &Path) -> (SaveStats, Vec<u8>, Vec<u8>) {
         let mem = test_mem();
         fill_test_mem(&mem);
-        let stats = write_streaming(path, &sample_head(), &mem, &[REGION_A, REGION_B])
+        let stats = write_streaming(path, &mut sample_head(), &mem, &[REGION_A, REGION_B])
             .expect("write_streaming");
         (stats, read_back(&mem, REGION_A), read_back(&mem, REGION_B))
     }
@@ -2073,7 +2235,7 @@ mod tests {
     fn v4_device_transport_section_survives_no_devices() {
         // The common case (no sticky device) must encode an empty section and read back empty — not
         // desync the stream. Also pins the layout header round-trip in isolation.
-        let head = SnapshotHead {
+        let mut head = SnapshotHead {
             vcpus: vec![sample_vcpu(3)],
             gic: vec![1, 2, 3, 4],
             gpio: None,
@@ -2089,7 +2251,7 @@ mod tests {
         let mem = test_mem();
         let path =
             std::env::temp_dir().join(format!("limina-snap-v4-empty-{}.bin", std::process::id()));
-        write_streaming(&path, &head, &mem, &[REGION_A]).expect("write");
+        write_streaming(&path, &mut head, &mem, &[REGION_A]).expect("write");
         let got = read(&path).expect("read");
         let _ = fs::remove_file(&path);
         assert!(got.head.devices.is_empty());
@@ -2114,7 +2276,7 @@ mod tests {
         }
         fn refused(mut v: Vec<u8>, what: &str) {
             v.resize(v.len().max(64), 0);
-            let err = match parse(StreamedFile::landed(v)) {
+            let err = match read_bytes(v) {
                 Ok(_) => panic!("a head with an implausible {what} count read"),
                 Err(e) => e.to_string(),
             };
@@ -2179,7 +2341,7 @@ mod tests {
         put_u32(&mut v, 1); // frames
         put_u64(&mut v, 0);
         v.push(FRAME_ZERO);
-        let file = parse(StreamedFile::landed(v)).expect("the head is sound");
+        let file = read_bytes(v).expect("the head is sound");
         let err = file
             .apply_ram(&test_mem())
             .err()
@@ -2219,7 +2381,7 @@ mod tests {
             put_u64(&mut v, off);
             v.push(FRAME_ZERO);
         }
-        let file = parse(StreamedFile::landed(v)).expect("the head is sound");
+        let file = read_bytes(v).expect("the head is sound");
         let err = file
             .apply_ram(&test_mem())
             .err()
@@ -2274,14 +2436,14 @@ mod tests {
         // A realistic 'LGPU' payload is large and compressible — it must take the lz4 (kind 2)
         // path and decode byte-identical. (sample_head()'s 6-byte payload covers the raw fallback.)
         let payload: Vec<u8> = (0..=255u8).cycle().take(2 << 20).collect();
-        let head = SnapshotHead {
-            gpu: Some(payload.clone()),
+        let mut head = SnapshotHead {
+            gpu: Some(payload[..].into()),
             ..sample_head()
         };
         let mem = test_mem();
         let path =
             std::env::temp_dir().join(format!("limina-snap-gpu-lz4-{}.bin", std::process::id()));
-        let stats = write_streaming(&path, &head, &mem, &[REGION_B]).expect("write");
+        let stats = write_streaming(&path, &mut head, &mem, &[REGION_B]).expect("write");
         let got = read(&path).expect("read");
         let _ = fs::remove_file(&path);
         assert_eq!(got.head.gpu.as_deref(), Some(payload.as_slice()));
@@ -2361,6 +2523,114 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    /// In guest RAM as the VMM builds it, and in a plain mapping.
+    #[test]
+    fn only_memory_nothing_was_stored_in_is_untouched() {
+        const LEN: usize = 8 * CHUNK_SIZE;
+        const GPA: u64 = 0x8000_0000;
+        let at = |n: usize| GPA + (n * CHUNK_SIZE) as u64;
+        let owned = hvf::guest_ram::allocate(
+            LEN as u64,
+            &hvf::guest_ram::BlockLayout::uniform(CHUNK_SIZE as u64).unwrap(),
+        )
+        .expect("guest RAM");
+        let plain = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(GPA), LEN)]).unwrap();
+        let plain = plain.get_host_address(GuestAddress(GPA)).unwrap();
+        for host in [owned as *mut u8, plain] {
+            // SAFETY: LEN bytes mapped above, for the life of the test.
+            let region = unsafe {
+                vm_memory::MmapRegion::build_raw(
+                    host,
+                    LEN,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                )
+            }
+            .unwrap();
+            let region = vm_memory::GuestRegionMmap::new(region, GuestAddress(GPA)).unwrap();
+            let mem = GuestMemoryMmap::from_regions(vec![region]).unwrap();
+            assert!((0..8).all(|n| untouched(&mem, at(n), CHUNK_SIZE)));
+            mem.write_obj(1u8, GuestAddress(at(1) + CHUNK_SIZE as u64 - 1))
+                .unwrap();
+            mem.write_slice(&vec![7; CHUNK_SIZE], GuestAddress(at(3)))
+                .unwrap();
+            let got: Vec<bool> = (0..8).map(|n| untouched(&mem, at(n), CHUNK_SIZE)).collect();
+            assert_eq!(got, [true, false, true, false, true, true, true, true]);
+            assert_eq!(mem.read_obj::<u8>(GuestAddress(at(3))).unwrap(), 7);
+        }
+    }
+
+    /// A file of more frames than there are buffers for goes through them whole.
+    #[test]
+    fn a_restore_reuses_its_buffers() {
+        let len = (frame_buffers() + 8) * CHUNK_SIZE;
+        let region = (0x8000_0000, len as u64);
+        let ram = || GuestMemoryMmap::from_ranges(&[(GuestAddress(region.0), len)]).unwrap();
+        // Noise, so that every frame is a full one.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut noise = Vec::with_capacity(len);
+        while noise.len() < len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            noise.extend_from_slice(&x.to_le_bytes());
+        }
+        let mem = ram();
+        mem.write_slice(&noise, GuestAddress(region.0)).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("limina-snap-reuse-{}.bin", std::process::id()));
+        write_streaming(&path, &mut sample_head(), &mem, &[region]).expect("write");
+        let got = read(&path).expect("read");
+        let back = ram();
+        got.apply_ram(&back).expect("apply");
+        let _ = fs::remove_file(&path);
+        assert!(read_back(&back, region) == noise);
+        assert!(got.apply_ram(&back).is_err(), "applied twice");
+    }
+
+    /// A VM resuming holds its RAM and the frames on their way into it: the reader makes no buffer
+    /// past its set, however long nobody takes a frame. The whole file beside the RAM put a 6 GiB
+    /// VM at 11. And the reader ends when its snapshot does.
+    #[test]
+    fn a_reader_nobody_empties_stops_at_its_buffers() {
+        struct Noise(std::sync::Arc<AtomicUsize>, io::Cursor<Vec<u8>>);
+        impl io::Read for Noise {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.1.read(buf)?;
+                self.0.fetch_add(n, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        const FRAMES: usize = 400;
+        let mut section = Vec::new();
+        put_u32(&mut section, 1);
+        put_u64(&mut section, 0x8000_0000);
+        put_u64(&mut section, (FRAMES * CHUNK_SIZE) as u64);
+        put_u32(&mut section, CHUNK_SIZE as u32);
+        put_u32(&mut section, FRAMES as u32);
+        for i in 0..FRAMES {
+            put_u64(&mut section, (i * CHUNK_SIZE) as u64);
+            section.push(FRAME_LZ4);
+            put_u32(&mut section, 0);
+            put_u64(&mut section, 128 << 10);
+            section.resize(section.len() + (128 << 10), 7);
+        }
+        let read = std::sync::Arc::new(AtomicUsize::new(0));
+        let stream = FrameStream::start(Noise(read.clone(), io::Cursor::new(section))).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let at = read.load(Ordering::Relaxed);
+        assert!(at <= (frame_buffers() + 2) * (129 << 10), "read {at} bytes");
+        drop(stream);
+        let t = std::time::Instant::now();
+        while std::sync::Arc::strong_count(&read) > 1 {
+            assert!(
+                t.elapsed().as_secs() < 5,
+                "the reader outlived its snapshot"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn snapshot_rejects_truncation() {
         let path =
@@ -2416,8 +2686,9 @@ mod tests {
     }
 
     /// The RAM regions a snapshot file covers, read back from its region headers.
-    fn file_regions(f: &SnapshotFile) -> Vec<(u64, u64)> {
-        let mut r = Reader::file(&f.raw, f.ram_off);
+    fn file_regions(path: &Path) -> Vec<(u64, u64)> {
+        let raw = StreamedFile::open(path).unwrap();
+        let mut r = Reader::file(&raw, read(path).unwrap().ram_off);
         let mut regions = Vec::new();
         for _ in 0..r.u32().unwrap() {
             let gpa = r.u64().unwrap();
@@ -2454,7 +2725,7 @@ mod tests {
         // hide the read/apply overlap under test. LIMINA_SNAPSHOT_BENCH_INDEX names a copy to
         // take it from instead, so a cold `src` stays cold until the timed read.
         let index = std::env::var_os("LIMINA_SNAPSHOT_BENCH_INDEX");
-        let regions = file_regions(&read(index.as_deref().map_or(src, Path::new)).unwrap());
+        let regions = file_regions(index.as_deref().map_or(src, Path::new));
         let ranges: Vec<_> = regions
             .iter()
             .map(|&(g, l)| (GuestAddress(g), l as usize))
@@ -2462,11 +2733,11 @@ mod tests {
         let mem = GuestMemoryMmap::from_ranges(&ranges).unwrap();
 
         let t0 = Instant::now();
-        let f = read(src).unwrap();
+        let mut f = read(src).unwrap();
         eprintln!(
             "bench: read + head verify {:.2}s ({} MiB)",
             t0.elapsed().as_secs_f64(),
-            f.raw.len >> 20
+            fs::metadata(src).unwrap().len() >> 20
         );
         let t = Instant::now();
         let a = f.apply_ram(&mem).unwrap();
@@ -2483,17 +2754,6 @@ mod tests {
             a.store.as_secs_f64()
         );
 
-        // After the apply, deliberately: this pass faults the whole mapping in, and running it
-        // first hid the restore's own page-in cost from apply_ram.
-        let t = Instant::now();
-        let crc = crc32(f.raw.all().unwrap());
-        let s = t.elapsed().as_secs_f64();
-        eprintln!(
-            "bench: crc32 one thread over the (now mapped-in) file {:.2}s ({:.2} GB/s, {crc:08x})",
-            s,
-            f.raw.len as f64 / s / 1e9
-        );
-
         // The save is dominated by CPU in the pool but its file write adds run-to-run noise, so
         // repeat it and report the spread.
         // LIMINA_SNAPSHOT_BENCH_SINK=null writes to /dev/null: the pool's compute alone.
@@ -2503,11 +2763,13 @@ mod tests {
         } else {
             src.with_extension("bench-out")
         };
+        let gpu = f.head.gpu.clone();
         let mut secs = Vec::new();
         for _ in 0..5 {
             let t = Instant::now();
-            let w = write_streaming(&out, &f.head, &mem, &regions).unwrap();
+            let w = write_streaming(&out, &mut f.head, &mem, &regions).unwrap();
             secs.push(t.elapsed().as_secs_f64());
+            f.head.gpu = gpu.clone();
             eprintln!(
                 "bench:   head {:.2}s, writer {:.2}s write / {:.2}s wait, pool {:.1}s work / \
                  {:.1}s stall",

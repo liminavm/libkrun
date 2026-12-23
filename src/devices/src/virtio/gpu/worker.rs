@@ -7,6 +7,7 @@ use std::thread;
 
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use utils::eventfd::EventFd;
+use utils::map_buf::MapBuf;
 
 #[cfg(target_os = "macos")]
 use crossbeam_channel::Sender;
@@ -69,7 +70,7 @@ pub enum WorkerCmd {
     /// journals + mapped-blob contents) for the VMM snapshot. Sent with the vCPUs quiesced,
     /// so no queue traffic races the capture.
     Snapshot {
-        reply: std::sync::mpsc::Sender<Option<Vec<u8>>>,
+        reply: std::sync::mpsc::Sender<Option<MapBuf>>,
     },
 }
 
@@ -133,7 +134,7 @@ pub struct Worker<F> {
     /// activation. Staged by the restore path; the guest's thaw resets the device (bus
     /// fallback: reset → features → DRIVER_OK), so replay must run AFTER that reset's
     /// `reset_session` and before any queue command — i.e. exactly at activation.
-    pending_restore: Arc<Mutex<Option<Vec<u8>>>>,
+    pending_restore: Arc<Mutex<Option<MapBuf>>>,
     /// limina M9.3: flipped true (+ notify) once the staged replay finished; the device's
     /// `activate` blocks the guest's DRIVER_OK on it (see `Gpu::restore_done`).
     restore_done: Arc<(Mutex<bool>, Condvar)>,
@@ -165,7 +166,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
         events_read: Arc<AtomicU32>,
         resize_evt: Arc<EventFd>,
         resize_pending: Arc<Mutex<VecDeque<DisplayUpdate>>>,
-        pending_restore: Arc<Mutex<Option<Vec<u8>>>>,
+        pending_restore: Arc<Mutex<Option<MapBuf>>>,
         restore_done: Arc<(Mutex<bool>, Condvar)>,
         dump_gate: Arc<DumpGate>,
         ext: Option<GpuExtConfig>,
@@ -255,7 +256,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
                 Ok(WorkerCmd::Snapshot { reply }) => {
                     let ext = self.snapshot_ext(&virtio_gpu);
                     Self::drain_fences(&virtio_gpu);
-                    let _ = reply.send(virtio_gpu.snapshot_gpu_payload(ext));
+                    let _ = reply.send(virtio_gpu.snapshot_gpu_payload(ext.as_ref()));
                     continue;
                 }
             };
@@ -308,7 +309,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
             // replay and landed in unmapped shmem (run-14 ring FATAL).
             let staged = self.pending_restore.lock().unwrap().take();
             if let Some(data) = staged {
-                if self.gpu_restore(&mut virtio_gpu, &data, &mem) {
+                if self.gpu_restore(&mut virtio_gpu, data, &mem) {
                     info!("gpu worker: staged snapshot replay complete");
                 } else {
                     warn!("gpu worker: staged snapshot replay failed; guest session will restart");
@@ -469,7 +470,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
     fn gpu_restore(
         &mut self,
         virtio_gpu: &mut VirtioGpu<F::Context>,
-        data: &[u8],
+        data: MapBuf,
         mem: &GuestMemoryMmap,
     ) -> bool {
         #[cfg(target_os = "macos")]
@@ -652,7 +653,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
                         Ok(WorkerCmd::Snapshot { reply }) => {
                             let ext = self.snapshot_ext(virtio_gpu);
                             Self::drain_fences(virtio_gpu);
-                            let _ = reply.send(virtio_gpu.snapshot_gpu_payload(ext));
+                            let _ = reply.send(virtio_gpu.snapshot_gpu_payload(ext.as_ref()));
                         }
                         // An Activate while already active shouldn't happen (the lifecycle is
                         // activate→reset→activate); ignore it. Empty = spurious wake.
@@ -938,10 +939,8 @@ impl<F: DisplayBackend + 'static> Worker<F> {
     /// limina: the extension's section of a snapshot, empty without one. Every context is exported
     /// first, which waits for its committed work (or loses the context), so the fence drain that
     /// follows finds its fences answered.
-    fn snapshot_ext(&self, virtio_gpu: &VirtioGpu<F::Context>) -> Vec<u8> {
-        let Some(ext) = self.ext.as_ref() else {
-            return Vec::new();
-        };
+    fn snapshot_ext(&self, virtio_gpu: &VirtioGpu<F::Context>) -> Option<ExtSnapshot> {
+        let ext = self.ext.as_ref()?;
         #[allow(unused_mut)]
         let mut s = ext.snapshot();
         #[cfg(target_os = "macos")]
@@ -957,7 +956,6 @@ impl<F: DisplayBackend + 'static> Worker<F> {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = virtio_gpu;
-        let bytes = s.to_bytes();
         info!(
             "gpu snapshot: extension: {} contexts ({} with rings), {} arenas, {} surfaces made, \
              {} MiB",
@@ -965,7 +963,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
             s.contexts.iter().filter(|c| c.ring.is_some()).count(),
             s.arenas.len(),
             s.made.len(),
-            bytes.len() >> 20
+            s.content_len() >> 20
         );
         debug!(
             "gpu snapshot: extension resources: made {:?}, held {:?}, exports {:?}",
@@ -973,7 +971,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
             s.held,
             s.exports.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>()
         );
-        bytes
+        Some(s)
     }
 
     /// limina restore, before the other renderers' replay: the extension's contexts, arenas,
