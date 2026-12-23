@@ -180,8 +180,12 @@ impl TpmBackend for JanusBackend {
     fn command(&mut self, locality: Locality, command: &[u8]) -> Vec<u8> {
         let locality =
             janus::Locality::new(locality.get()).expect("the device has five localities");
-        // What to go back to should the command's effect turn out not to be storable.
-        let before = self.file.is_some().then(|| self.tpm.snapshot());
+        // What to go back to should the command's effect turn out not to be storable. The clocks
+        // come first: what they change is not the command's.
+        let before = self.file.is_some().then(|| {
+            self.tpm.advance_clocks();
+            self.tpm.snapshot()
+        });
         let response = self.tpm.execute(locality, command);
         trace!(
             "tpm: command {:#x} -> {:#x}",
@@ -201,6 +205,9 @@ impl TpmBackend for JanusBackend {
         }
         let before = before.expect("there is a file");
         match janus::Janus::resume(Host::new(), &before) {
+            // It changed nothing: what could not be written was already waiting, and a guest that
+            // only reads must not be refused for it.
+            Ok(tpm) if *tpm.state() == *self.tpm.state() => response,
             Ok(tpm) => {
                 self.tpm = tpm;
                 NV_UNAVAILABLE.to_vec()
@@ -372,6 +379,13 @@ mod tests {
         tpm.init();
         writable(false);
         assert_eq!(rc(&tpm.command(l, &STARTUP)), 0, "a boot goes on");
+        // TPM2_GetCapability of the PCR banks, and TPM2_GetRandom of 8 bytes.
+        let banks = [
+            0x80, 0x01, 0, 0, 0, 22, 0, 0, 0x01, 0x7a, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        let random = [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x7b, 0, 8];
+        assert_eq!(rc(&tpm.command(l, &banks)), 0, "a read is not a write");
+        assert_eq!(rc(&tpm.command(l, &random)), 0);
         let stored = fs::read(&path).unwrap();
         assert_eq!(rc(&tpm.command(l, &change_owner_auth(b"", b"new"))), 0x923);
         assert_eq!(fs::read(&path).unwrap(), stored);
