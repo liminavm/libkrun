@@ -2037,6 +2037,7 @@ pub struct BlockDevice {
     sync_mode: SyncMode,
     parallel_reads: bool,
     read_pool_size: Option<NonZeroUsize>,
+    open_referenced_files: bool,
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(send, cfg = "feature = \"blk\""))]
@@ -2060,12 +2061,23 @@ impl BlockDevice {
             sync_mode: SyncMode::default(),
             parallel_reads: false,
             read_pool_size: None,
+            open_referenced_files: true,
         })
     }
 
     /// Set whether the block device is read-only.
     pub fn set_read_only(&mut self, read_only: bool) {
         self.is_read_only = read_only;
+    }
+
+    /// Set whether the image may name other files for the device to open: the backing file and the
+    /// external data file of a qcow2 image, and the extents of a VMDK one.
+    ///
+    /// Enabled by default. Disable it when the guest may have written the image's header, which it
+    /// can whenever the image was once attached as a raw disk: the header can name any file this
+    /// process can open. An image that names one then fails to attach.
+    pub fn set_open_referenced_files(&mut self, enabled: bool) {
+        self.open_referenced_files = enabled;
     }
 
     /// Set whether to bypass the host caches.
@@ -2123,6 +2135,7 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
             self.sync_mode,
             self.parallel_reads,
             self.read_pool_size,
+            self.open_referenced_files,
         )
         .map_err(os_error("create the block device"))?;
 

@@ -20,8 +20,9 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 
 use imago::{
-    DynStorage, FormatAccess, FormatDriverBuilder, PermissiveImplicitOpenGate, Storage,
-    StorageOpenOptions, file::File as ImagoFile, qcow2::Qcow2, raw::Raw, vmdk::Vmdk,
+    DenyImplicitOpenGate, DynStorage, FormatAccess, FormatDriverBuilder,
+    PermissiveImplicitOpenGate, Storage, StorageOpenOptions, file::File as ImagoFile, qcow2::Qcow2,
+    raw::Raw, vmdk::Vmdk,
 };
 use log::{error, warn};
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
@@ -285,6 +286,7 @@ impl Block {
         sync_mode: SyncMode,
         parallel_reads: bool,
         read_pool_size: Option<NonZeroUsize>,
+        open_referenced_files: bool,
     ) -> io::Result<Block> {
         let disk_image = OpenOptions::new()
             .read(true)
@@ -310,7 +312,11 @@ impl Block {
                         Box::new(file),
                         !is_disk_read_only,
                     )?;
-                qcow2.open_implicit_dependencies()?;
+                if open_referenced_files {
+                    qcow2.open_implicit_dependencies()?;
+                } else {
+                    qcow2.open_implicit_dependencies_gated(DenyImplicitOpenGate::default())?;
+                }
                 FormatAccess::new(qcow2)
             }
             DiskFormat::Raw => {
@@ -321,8 +327,12 @@ impl Block {
             DiskFormat::Vmdk => {
                 let vmdk = Vmdk::<Box<dyn DynStorage>, Arc<imago::FormatAccess<_>>>::builder(
                     Box::new(file),
-                )
-                .open(PermissiveImplicitOpenGate::default())?;
+                );
+                let vmdk = if open_referenced_files {
+                    vmdk.open(PermissiveImplicitOpenGate::default())?
+                } else {
+                    vmdk.open(DenyImplicitOpenGate::default())?
+                };
                 FormatAccess::new(vmdk)
             }
         };
@@ -515,6 +525,72 @@ mod tests {
     use crate::virtio::queue::tests::VirtQueue as GuestQueue;
     use crate::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 
+    /// A 64 KiB version 3 qcow2 image with nothing allocated, naming the file it is based on or the
+    /// one its data is in.
+    fn qcow2_naming(path: &std::path::Path, named: &std::path::Path, as_data: bool) {
+        const CLUSTER: usize = 65536;
+        let name = named.to_str().expect("a UTF-8 path").as_bytes();
+        let mut image = vec![0u8; 4 * CLUSTER];
+        let mut put = |at: usize, bytes: &[u8]| image[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, b"QFI\xfb");
+        put(4, &3u32.to_be_bytes());
+        put(20, &16u32.to_be_bytes()); // cluster bits
+        put(24, &(CLUSTER as u64).to_be_bytes()); // size
+        put(36, &1u32.to_be_bytes()); // one L1 entry
+        put(40, &(CLUSTER as u64).to_be_bytes());
+        put(48, &(2 * CLUSTER as u64).to_be_bytes()); // refcount table
+        put(56, &1u32.to_be_bytes());
+        put(96, &4u32.to_be_bytes()); // 16-bit refcounts
+        put(100, &104u32.to_be_bytes()); // header length
+        if as_data {
+            put(72, &4u64.to_be_bytes()); // incompatible feature: external data file
+            put(104, &0x4441_5441u32.to_be_bytes());
+            put(108, &(name.len() as u32).to_be_bytes());
+            put(112, name);
+        } else {
+            put(8, &1024u64.to_be_bytes());
+            put(16, &(name.len() as u32).to_be_bytes());
+            put(1024, name);
+        }
+        put(2 * CLUSTER, &(3 * CLUSTER as u64).to_be_bytes());
+        for cluster in 0..4 {
+            put(3 * CLUSTER + 2 * cluster, &1u16.to_be_bytes());
+        }
+        std::fs::write(path, image).expect("write the image");
+    }
+
+    /// With referenced files closed, an image that names one does not attach, whichever way it
+    /// names it. The same images attach when they are allowed.
+    #[test]
+    fn an_image_opens_the_files_it_names_only_when_allowed() {
+        let named = NamedTempFile::new().expect("create the named file");
+        named.as_file().set_len(65536).expect("size the named file");
+        let image = NamedTempFile::new().expect("create the image");
+        for as_data in [false, true] {
+            qcow2_naming(image.path(), named.path(), as_data);
+            let open = |open_referenced_files| {
+                Block::new(
+                    "named".to_string(),
+                    None,
+                    CacheType::Unsafe,
+                    image.path().to_path_buf(),
+                    DiskFormat::Qcow2,
+                    false,
+                    false,
+                    SyncMode::None,
+                    false,
+                    None,
+                    open_referenced_files,
+                )
+            };
+            open(true).map(drop).expect("the image is well formed");
+            let refused = open(false)
+                .map(drop)
+                .expect_err("the named file was opened");
+            assert!(refused.to_string().contains("denied"), "{refused}");
+        }
+    }
+
     fn backing_file() -> File {
         let file = tempfile().expect("create backing file");
         file.set_len(SECTOR_SIZE).expect("size backing file");
@@ -541,6 +617,7 @@ mod tests {
             SyncMode::None,
             false,
             None,
+            true,
         )
         .unwrap();
 
@@ -615,6 +692,7 @@ mod tests {
             SyncMode::None,
             false,
             None,
+            true,
         )
         .unwrap();
 
