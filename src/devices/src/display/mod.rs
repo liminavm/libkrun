@@ -6,7 +6,7 @@
 //! This module provides display-related functionality that can be shared
 //! across different device types (virtio-gpu, vhost-user-gpu, etc.).
 
-#![cfg(any(feature = "gpu", feature = "vhost-user"))]
+#![cfg(any(feature = "gpu", feature = "vhost-user", fuzzing))]
 
 pub mod display_backend;
 pub mod edid;

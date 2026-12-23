@@ -14,7 +14,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-devices = { package = "krun-devices", path = "../src/devices", features = ["usb"] }
+devices = { package = "krun-devices", path = "../src/devices", features = ["usb", "krun_display"] }
 libfuzzer-sys = "0.4"
 utils = { package = "krun-utils", path = "../src/utils" }
 krun = { package = "libkrun", path = "../src/libkrun", features = ["usb"] }
