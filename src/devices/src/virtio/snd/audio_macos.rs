@@ -226,6 +226,23 @@ pub(crate) fn default_output_latency_frames() -> u32 {
         .saturating_add(stream_latency.unwrap_or(0))
 }
 
+/// The part of [`default_output_latency_frames`] that comes after the time CoreAudio stamps a
+/// buffer with: the device's and its stream's latency.
+pub(super) fn output_pipeline_frames() -> u32 {
+    let Some(device) = object_u32(
+        K_AUDIO_OBJECT_SYSTEM_OBJECT,
+        K_AUDIO_HW_PROP_DEFAULT_OUTPUT_DEVICE,
+        K_AUDIO_OBJ_SCOPE_GLOBAL,
+    ) else {
+        return 0;
+    };
+    let stream = first_output_stream(device)
+        .and_then(|s| object_u32(s, K_AUDIO_DEV_PROP_LATENCY, K_AUDIO_OBJ_SCOPE_GLOBAL));
+    object_u32(device, K_AUDIO_DEV_PROP_LATENCY, K_AUDIO_OBJ_SCOPE_OUTPUT)
+        .unwrap_or(0)
+        .saturating_add(stream.unwrap_or(0))
+}
+
 /// The first output stream of `device`, whose latency the device property omits.
 fn first_output_stream(device: u32) -> Option<u32> {
     let addr = AudioObjectPropertyAddress {
@@ -261,7 +278,7 @@ fn first_output_stream(device: u32) -> Option<u32> {
 /// the CoreAudio render callback. Monotonic indices modulo capacity; the atomics
 /// publish visibility of the cells the other side may read. Fixed capacity so the
 /// callback's pointer to it never dangles across a re-prepare.
-struct SpscRing {
+pub(super) struct SpscRing {
     buf: Box<[std::cell::UnsafeCell<f32>]>,
     cap: usize,
     head: AtomicUsize, // consumer position (frames*channels units)
@@ -275,7 +292,7 @@ unsafe impl Sync for SpscRing {}
 unsafe impl Send for SpscRing {}
 
 impl SpscRing {
-    fn new(cap: usize) -> Self {
+    pub(super) fn new(cap: usize) -> Self {
         let mut v = Vec::with_capacity(cap);
         v.resize_with(cap, || std::cell::UnsafeCell::new(0.0));
         SpscRing {
@@ -288,7 +305,7 @@ impl SpscRing {
 
     /// Producer: append up to `samples.len()`; returns the number actually written
     /// (fewer than requested only if the ring is full).
-    fn push(&self, samples: &[f32]) -> usize {
+    pub(super) fn push(&self, samples: &[f32]) -> usize {
         let head = self.head.load(Ordering::Acquire);
         let tail = self.tail.load(Ordering::Relaxed);
         let space = self.cap - (tail - head);
@@ -303,7 +320,7 @@ impl SpscRing {
 
     /// Consumer: fill `out` from the ring; returns the number of samples read (fewer
     /// than `out.len()` on underrun).
-    fn pull(&self, out: &mut [f32]) -> usize {
+    pub(super) fn pull(&self, out: &mut [f32]) -> usize {
         let tail = self.tail.load(Ordering::Acquire);
         let head = self.head.load(Ordering::Relaxed);
         let avail = tail - head;
@@ -314,6 +331,11 @@ impl SpscRing {
         }
         self.head.store(head + n, Ordering::Release);
         n
+    }
+
+    /// Room left (producer-side view).
+    pub(super) fn space(&self) -> usize {
+        self.cap - (self.tail.load(Ordering::Relaxed) - self.head.load(Ordering::Acquire))
     }
 
     fn reset(&self) {
@@ -338,6 +360,8 @@ struct AudioShared {
     /// and completes the corresponding tx descriptors.
     completion_evt: Arc<EventFd>,
     channels: usize,
+    /// `LIMINA_SND_TAP`.
+    tap: Option<Arc<super::tap_macos::Tap>>,
 }
 
 /// One second of stereo f32 at 48 kHz. The guest only keeps `buffer_bytes` in flight,
@@ -347,7 +371,7 @@ const RING_FRAMES: usize = 48_000;
 extern "C" fn render(
     in_ref_con: *mut c_void,
     _io_action_flags: *mut u32,
-    _in_time_stamp: *const c_void,
+    in_time_stamp: *const c_void,
     _in_bus_number: u32,
     in_number_frames: u32,
     io_data: *mut AudioBufferList,
@@ -369,6 +393,10 @@ extern "C" fn render(
         for s in out.iter_mut().skip(got) {
             *s = 0.0;
         }
+    }
+    if let Some(tap) = &shared.tap {
+        // SAFETY: the stamp is the one CoreAudio passed this callback.
+        unsafe { tap.note(in_time_stamp, shared.channels, got, out) };
     }
     if got > 0 {
         shared
@@ -406,6 +434,7 @@ impl OutputStream {
             frames_consumed: AtomicU64::new(0),
             completion_evt,
             channels,
+            tap: super::tap_macos::get(),
         });
 
         unsafe {
