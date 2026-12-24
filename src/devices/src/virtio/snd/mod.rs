@@ -19,6 +19,8 @@
 mod audio_macos;
 mod device;
 mod protocol;
+#[cfg(target_os = "macos")]
+mod tap_macos;
 mod worker;
 
 pub use self::defs::uapi::VIRTIO_ID_SOUND as TYPE_SND;
