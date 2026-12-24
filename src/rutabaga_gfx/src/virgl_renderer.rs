@@ -463,7 +463,15 @@ impl RutabagaComponent for VirglRenderer {
             .r
             .with("resource_surface_port", |r| r.resource_surface_port(handle))?
             .map_err(|_| RutabagaError::Unsupported)?;
-        Ok((port.into_raw(), surface_desc(shape)))
+        Ok((
+            port.into_raw(),
+            SurfaceDesc {
+                width: shape.width,
+                height: shape.height,
+                drm_fourcc: shape.drm_fourcc.get(),
+                stride: shape.bytes_per_row,
+            },
+        ))
     }
 
     #[cfg(target_os = "macos")]
