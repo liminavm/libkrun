@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use zeroize::Zeroizing;
+
 use super::{Locality, TpmBackend};
 
 /// Randomness from the host's CSPRNG, and time from its monotonic clock.
@@ -37,16 +39,29 @@ impl janus::Platform for Host {
     }
 }
 
-/// Where the TPM's NV lives between runs, and what was last written there.
+/// Where the TPM's NV lives between runs, and the fingerprint of what the file holds: enough to
+/// tell whether the NV changed since, without a second copy of its secrets. `None` until there is a
+/// file.
 struct StateFile {
     path: PathBuf,
-    written: Vec<u8>,
+    written: Option<[u8; 32]>,
 }
 
 impl StateFile {
+    /// Stores `state` unless the file already holds it.
+    fn store(&mut self, state: &[u8]) -> io::Result<()> {
+        let fingerprint = janus::fingerprint(state);
+        if self.written == Some(fingerprint) {
+            return Ok(());
+        }
+        self.write(state)?;
+        self.written = Some(fingerprint);
+        Ok(())
+    }
+
     /// Replaces the file with `state`: a sibling `.tmp`, readable by its owner only, synced,
     /// then renamed over it, so the path never holds a partial state.
-    fn write(&mut self, state: &[u8]) -> io::Result<()> {
+    fn write(&self, state: &[u8]) -> io::Result<()> {
         let mut name = self.path.file_name().unwrap_or_default().to_os_string();
         name.push(".tmp");
         let tmp = self.path.with_file_name(name);
@@ -62,8 +77,6 @@ impl StateFile {
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::File::open(dir)?.sync_all()?;
         }
-        self.written.clear();
-        self.written.extend_from_slice(state);
         Ok(())
     }
 }
@@ -112,7 +125,7 @@ impl JanusBackend {
     /// A TPM without an EK certificate is given one by `certifier`, and the state file is
     /// rewritten with it.
     pub fn with_state_file(path: &Path, certifier: Option<&EkCertifier>) -> io::Result<Self> {
-        let (mut tpm, existing) = match fs::read(path) {
+        let (mut tpm, written) = match fs::read(path).map(Zeroizing::new) {
             Ok(bytes) => {
                 let tpm = janus::Janus::restore(Host::new(), &bytes).map_err(|e| {
                     io::Error::new(
@@ -120,7 +133,7 @@ impl JanusBackend {
                         format!("{}: {e}", path.display()),
                     )
                 })?;
-                (tpm, Some(bytes))
+                (tpm, Some(janus::fingerprint(&bytes)))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 (janus::Janus::manufacture(Host::new()), None)
@@ -130,12 +143,9 @@ impl JanusBackend {
         certify(&mut tpm, certifier);
         let mut file = StateFile {
             path: path.to_owned(),
-            written: existing.unwrap_or_default(),
+            written,
         };
-        let state = tpm.state();
-        if file.written != *state {
-            file.write(&state)?;
-        }
+        file.store(&tpm.state())?;
         Ok(JanusBackend {
             tpm,
             file: Some(file),
@@ -147,11 +157,7 @@ impl JanusBackend {
         let Some(file) = &mut self.file else {
             return Ok(());
         };
-        let state = self.tpm.state();
-        if file.written == *state {
-            return Ok(());
-        }
-        file.write(&state).inspect_err(|e| {
+        file.store(&self.tpm.state()).inspect_err(|e| {
             error!(
                 "tpm: writing its state to {} failed: {e}",
                 file.path.display()
@@ -236,10 +242,7 @@ impl TpmBackend for JanusBackend {
         })?;
         // Stored first: an error leaves both the TPM and its file as they were.
         if let Some(file) = &mut self.file {
-            let state = tpm.state();
-            if file.written != *state {
-                file.write(&state)?;
-            }
+            file.store(&tpm.state())?;
         }
         self.tpm = tpm;
         Ok(())
