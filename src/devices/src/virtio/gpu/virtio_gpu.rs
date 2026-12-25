@@ -65,6 +65,8 @@ pub struct GpuBackendConfig {
     render_server_fd: Option<OwnedFd>,
     /// limina: virglrenderer flags the capsets and the setters here cannot express.
     virglrenderer_flags: u32,
+    /// limina: what the renderer tells the VMM of beside fences.
+    renderer_callbacks: rutabaga_gfx::RendererCallbacks,
     #[cfg(target_os = "linux")]
     paths: Vec<RutabagaChannel>,
 }
@@ -105,6 +107,12 @@ impl GpuBackendConfig {
     /// passed to the renderer as they are.
     pub fn set_virglrenderer_flags(&mut self, flags: u32) {
         self.virglrenderer_flags = flags;
+    }
+
+    /// limina: what the renderer tells the VMM of beside fences: the surfaces it mints, the
+    /// copies it needs made, the video it decodes. Passed to the renderer as they are.
+    pub fn set_renderer_callbacks(&mut self, callbacks: rutabaga_gfx::RendererCallbacks) {
+        self.renderer_callbacks = callbacks;
     }
 
     #[cfg(target_os = "linux")]
@@ -1264,6 +1272,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
         } else {
             builder
         };
+        let builder = builder.set_renderer_callbacks(config.renderer_callbacks);
         // SAFETY: the descriptor is ours, taken out of the OwnedFd.
         let server = config.render_server_fd.map(|fd| unsafe {
             rutabaga_gfx::RutabagaDescriptor::from_raw_descriptor(fd.into_raw_fd())

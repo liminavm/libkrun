@@ -1545,6 +1545,7 @@ pub struct RutabagaBuilder {
     debug_handler: Option<RutabagaDebugHandler>,
     export_table: Option<ExportTable>,
     pipeline_cache_key: Option<crate::PipelineCacheKey>,
+    renderer_callbacks: crate::RendererCallbacks,
 }
 
 impl RutabagaBuilder {
@@ -1566,6 +1567,7 @@ impl RutabagaBuilder {
             debug_handler: None,
             export_table: None,
             pipeline_cache_key: None,
+            renderer_callbacks: Default::default(),
         }
     }
 
@@ -1679,6 +1681,16 @@ impl RutabagaBuilder {
         self
     }
 
+    /// limina: what virglrs tells the VMM of beside fences: the surfaces it mints, the copies it
+    /// needs made, the video it decodes.
+    pub fn set_renderer_callbacks(
+        mut self,
+        callbacks: crate::RendererCallbacks,
+    ) -> RutabagaBuilder {
+        self.renderer_callbacks = callbacks;
+        self
+    }
+
     /// Builds Rutabaga and returns a handle to it.
     ///
     /// This should be only called once per every virtual machine instance.  Rutabaga tries to
@@ -1772,6 +1784,7 @@ impl RutabagaBuilder {
                     fence_handler.clone(),
                     rutabaga_server_descriptor,
                     self.pipeline_cache_key.take(),
+                    std::mem::take(&mut self.renderer_callbacks),
                 )?;
                 rutabaga_components.insert(RutabagaComponentType::VirglRenderer, virgl);
 
