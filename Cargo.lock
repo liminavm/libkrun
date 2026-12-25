@@ -1094,6 +1094,7 @@ dependencies = [
  "vmm-sys-util",
  "windows-sys",
  "zerocopy",
+ "zeroize",
 ]
 
 [[package]]

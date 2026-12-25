@@ -17,7 +17,7 @@ blk = []
 snd = []
 usb = []
 # The janus TPM 2.0 engine as a backend for the TIS device (limina).
-tpm = ["dep:janus", "dep:getrandom"]
+tpm = ["dep:janus", "dep:getrandom", "dep:zeroize"]
 gpu = ["rutabaga_gfx", "thiserror", "zerocopy", "krun_display"]
 gpu-virglrenderer = ["gpu", "rutabaga_gfx/virgl_renderer", "rutabaga_gfx/virgl_renderer_next"]
 input = ["zerocopy", "krun_input"]
@@ -51,6 +51,7 @@ polly = { package = "krun-polly", version = "=0.1.0-2.0.0", path = "../polly" }
 rutabaga_gfx = { package = "krun-rutabaga-gfx", version = "=0.1.0-2.0.0-dev", path = "../rutabaga_gfx", optional = true }
 janus = { path = "../../../janus", optional = true }
 getrandom = { version = "0.4.3", optional = true }
+zeroize = { version = "1.9", optional = true }
 imago = { version = "0.2.6", default-features = false, features = ["sync", "vm-memory"] }
 
 [target.'cfg(unix)'.dependencies]
