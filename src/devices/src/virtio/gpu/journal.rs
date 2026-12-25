@@ -21,7 +21,8 @@ use std::sync::atomic::Ordering;
 
 use super::trace::GpuTraceStats;
 pub use crate::virtio::gpu_snapshot::{
-    CursorSnapshot, GpuJournalEntry, GpuJournalOp, GpuSnapshotPayload, ScanoutFrame,
+    ContextState, CursorSnapshot, GpuJournalEntry, GpuJournalOp, GpuSnapshotPayload, ScanoutFrame,
+    StatePart,
 };
 
 pub struct GpuJournal {

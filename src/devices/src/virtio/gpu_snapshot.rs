@@ -1,5 +1,5 @@
-// The GPU section of the VM snapshot file, as bytes: the journal's ops, each venus context's
-// wire journal, the contents of mapped blobs and device memory, and the display state, written
+// The GPU section of the VM snapshot file, as bytes: the journal's ops, each context's state as
+// the renderer gave it, the contents of mapped blobs, and the display state, written
 // at snapshot and read back at restore (limina docs/design/venus-snapshot-replay.md).
 //
 // Split out of `gpu/journal.rs` so it builds without the `gpu` feature, and in every test build:
@@ -104,8 +104,8 @@ pub struct GpuJournalEntry {
 // --- P1 snapshot payload: the GPU section of the VM snapshot file -----------
 //
 // One opaque byte blob assembled by the worker at snapshot and consumed by the
-// worker at restore: the rutabaga-layer journal above, plus each venus
-// context's serialized vkr wire journal (virglrenderer's VKJR format), plus
+// worker at restore: the rutabaga-layer journal above, plus each context's
+// state in the renderer's own parts, plus
 // the raw contents of every guest-mapped blob (rings, reply shmems, staging —
 // their bytes live in HOST allocations, not in the guest-RAM dump).
 
@@ -143,7 +143,18 @@ const PAYLOAD_MAGIC: u32 = 0x5550_474c; // 'LGPU' LE
 // v9: + ext — the native-context extension's section (its books, its arenas' bytes and each
 // context's export), opaque here: the extension writes and reads it.
 // v10: + each generated EDID's exact refresh rate (`refresh_millihertz`).
-const PAYLOAD_VERSION: u32 = 10;
+// v11: each context's state is one list of parts, named by the renderer (`contexts`), where v10
+// had a section for each kind of part. v10 is still read.
+const PAYLOAD_VERSION: u32 = 11;
+
+/// The renderer's names for what v10 filed by kind: virglrs's `snapshot::PartName`.
+mod v10_part {
+    pub const JOURNAL: u32 = 1;
+    pub const SYNC: u32 = 2;
+    /// Its key is the `VkDeviceMemory`'s object id.
+    pub const MEMORY: u32 = 3;
+    pub const CONTENT: u32 = 4;
+}
 
 fn put_u32(buf: &mut MapBuf, v: u32) {
     buf.extend_from_slice(&v.to_le_bytes());
@@ -206,27 +217,13 @@ impl<'a> Cursor<'a> {
 #[derive(Default)]
 pub struct GpuSnapshotPayload {
     pub ops: Vec<GpuJournalEntry>,
-    /// per journaled context: (ctx_id, the renderer's serialized journal — opaque here,
-    /// and not one format: the classic and venus renderers each write their own)
-    pub vkr_journals: Vec<(u32, Vec<u8>)>,
+    /// per context with anything to rebuild, in the order the contexts were made.
+    pub contexts: Vec<ContextState>,
     /// per guest-mapped blob: (resource_id, raw bytes at snapshot)
     pub blob_contents: Vec<(u32, SharedBytes)>,
-    /// per capturable VkDeviceMemory: (ctx_id, vkr object id, raw bytes at
-    /// snapshot). The P2 class: never-mapped host allocations — textures,
-    /// render targets, non-staging buffers — invisible to both the guest-RAM
-    /// dump and the mapped-blob capture above.
-    pub memory_contents: Vec<(u32, u64, SharedBytes)>,
-    /// per venus context: opaque vkr sync-state blob (fence signaled status +
-    /// timeline semaphore counter values) applied by the restore-time sync
-    /// fast-forward — see vkr_renderer_sync_export/restore in the fork.
-    pub sync_states: Vec<(u32, Vec<u8>)>,
     /// v4: the last cursor-overlay state, re-applied to the display backend at
     /// restore. `None` = cursor hidden (or never set) at snapshot.
     pub cursor: Option<CursorSnapshot>,
-    /// v6: per classic context, the opaque vrend resource-content blob
-    /// (virgl_renderer_limina_classic_content_export), uploaded back after the
-    /// context's wire replay.
-    pub classic_contents: Vec<(u32, SharedBytes)>,
     /// v7: the per-scanout display configuration (size, position, EDID, connected)
     /// in force at snapshot, re-applied to the restored device before the guest
     /// resumes and re-probes.
@@ -237,6 +234,22 @@ pub struct GpuSnapshotPayload {
     pub scanout_frames: Vec<ScanoutFrame>,
     /// v9: the native-context extension's section, empty without one.
     pub ext: SharedBytes,
+}
+
+/// One context's state, in the parts the renderer took it in. Which parts there are, and what is in
+/// them, is the renderer's.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ContextState {
+    pub ctx_id: u32,
+    pub parts: Vec<StatePart>,
+}
+
+/// A part of a [`ContextState`], under the renderer's name for it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct StatePart {
+    pub tag: u32,
+    pub key: u64,
+    pub bytes: SharedBytes,
 }
 
 /// One scanout's presented pixels, tightly packed BGRA/RGBA at `width * 4` stride —
@@ -279,8 +292,8 @@ impl GpuSnapshotPayload {
         // Room for the contents, which are nearly all of it, so that they are never copied again
         // to grow.
         let contents = self.blob_contents.iter().map(|(_, b)| b.len());
-        let contents = contents.chain(self.memory_contents.iter().map(|(_, _, b)| b.len()));
-        let contents = contents.chain(self.classic_contents.iter().map(|(_, b)| b.len()));
+        let parts = self.contexts.iter().flat_map(|c| &c.parts);
+        let contents = contents.chain(parts.map(|p| p.bytes.len()));
         let contents = contents.chain(self.scanout_frames.iter().map(|f| f.pixels.len()));
         let mut buf = MapBuf::with_capacity(contents.sum::<usize>() + ext_len + (4 << 20));
         put_u32(&mut buf, PAYLOAD_MAGIC);
@@ -424,31 +437,21 @@ impl GpuSnapshotPayload {
             }
         }
 
-        put_u32(&mut buf, self.vkr_journals.len() as u32);
-        for (ctx_id, bytes) in &self.vkr_journals {
-            put_u32(&mut buf, *ctx_id);
-            put_u64(&mut buf, bytes.len() as u64);
-            buf.extend_from_slice(bytes);
+        put_u32(&mut buf, self.contexts.len() as u32);
+        for c in &self.contexts {
+            put_u32(&mut buf, c.ctx_id);
+            put_u32(&mut buf, c.parts.len() as u32);
+            for p in &c.parts {
+                put_u32(&mut buf, p.tag);
+                put_u64(&mut buf, p.key);
+                put_u64(&mut buf, p.bytes.len() as u64);
+                buf.extend_from_slice(&p.bytes);
+            }
         }
 
         put_u32(&mut buf, self.blob_contents.len() as u32);
         for (res_id, bytes) in &self.blob_contents {
             put_u32(&mut buf, *res_id);
-            put_u64(&mut buf, bytes.len() as u64);
-            buf.extend_from_slice(bytes);
-        }
-
-        put_u32(&mut buf, self.memory_contents.len() as u32);
-        for (ctx_id, mem_id, bytes) in &self.memory_contents {
-            put_u32(&mut buf, *ctx_id);
-            put_u64(&mut buf, *mem_id);
-            put_u64(&mut buf, bytes.len() as u64);
-            buf.extend_from_slice(bytes);
-        }
-
-        put_u32(&mut buf, self.sync_states.len() as u32);
-        for (ctx_id, bytes) in &self.sync_states {
-            put_u32(&mut buf, *ctx_id);
             put_u64(&mut buf, bytes.len() as u64);
             buf.extend_from_slice(bytes);
         }
@@ -470,14 +473,6 @@ impl GpuSnapshotPayload {
                 buf.extend_from_slice(&c.pixels);
             }
             None => buf.push(0),
-        }
-
-        // v6 classic-contents section.
-        put_u32(&mut buf, self.classic_contents.len() as u32);
-        for (ctx_id, bytes) in &self.classic_contents {
-            put_u32(&mut buf, *ctx_id);
-            put_u64(&mut buf, bytes.len() as u64);
-            buf.extend_from_slice(bytes);
         }
 
         // v7 displays section.
@@ -519,11 +514,35 @@ impl GpuSnapshotPayload {
             c.take(len)?;
             Some(SharedBytes::Part(data.clone(), start..start + len))
         };
-        if c.u32()? != PAYLOAD_MAGIC || c.u32()? != PAYLOAD_VERSION {
+        if c.u32()? != PAYLOAD_MAGIC {
             return None;
         }
+        let v10 = match c.u32()? {
+            PAYLOAD_VERSION => false,
+            10 => true,
+            _ => return None,
+        };
 
         let mut payload = GpuSnapshotPayload::default();
+        // A v10 section of `(ctx, key?, bytes)`, each entry going to its context's parts.
+        let kind = |c: &mut Cursor, contexts: &mut Vec<ContextState>, tag: u32| {
+            for _ in 0..c.u32()? {
+                let ctx_id = c.u32()?;
+                let key = if tag == v10_part::MEMORY { c.u64()? } else { 0 };
+                let len = c.u64()? as usize;
+                let bytes = part(c, len)?;
+                let at = contexts.iter().position(|s| s.ctx_id == ctx_id);
+                let at = at.unwrap_or_else(|| {
+                    contexts.push(ContextState {
+                        ctx_id,
+                        parts: Vec::new(),
+                    });
+                    contexts.len() - 1
+                });
+                contexts[at].parts.push(StatePart { tag, key, bytes });
+            }
+            Some(())
+        };
         let nops = c.u32()?;
         for i in 0..nops {
             let vkr_seq = c.u64()?;
@@ -628,11 +647,20 @@ impl GpuSnapshotPayload {
             });
         }
 
-        let nvkr = c.u32()?;
-        for _ in 0..nvkr {
-            let ctx_id = c.u32()?;
-            let len = c.u64()? as usize;
-            payload.vkr_journals.push((ctx_id, c.take(len)?.to_vec()));
+        if v10 {
+            kind(&mut c, &mut payload.contexts, v10_part::JOURNAL)?;
+        } else {
+            for _ in 0..c.u32()? {
+                let ctx_id = c.u32()?;
+                let mut parts = Vec::new();
+                for _ in 0..c.u32()? {
+                    let (tag, key) = (c.u32()?, c.u64()?);
+                    let len = c.u64()? as usize;
+                    let bytes = part(&mut c, len)?;
+                    parts.push(StatePart { tag, key, bytes });
+                }
+                payload.contexts.push(ContextState { ctx_id, parts });
+            }
         }
 
         let nblobs = c.u32()?;
@@ -642,21 +670,9 @@ impl GpuSnapshotPayload {
             payload.blob_contents.push((res_id, part(&mut c, len)?));
         }
 
-        let nmems = c.u32()?;
-        for _ in 0..nmems {
-            let ctx_id = c.u32()?;
-            let mem_id = c.u64()?;
-            let len = c.u64()? as usize;
-            payload
-                .memory_contents
-                .push((ctx_id, mem_id, part(&mut c, len)?));
-        }
-
-        let nsyncs = c.u32()?;
-        for _ in 0..nsyncs {
-            let ctx_id = c.u32()?;
-            let len = c.u64()? as usize;
-            payload.sync_states.push((ctx_id, c.take(len)?.to_vec()));
+        if v10 {
+            kind(&mut c, &mut payload.contexts, v10_part::MEMORY)?;
+            kind(&mut c, &mut payload.contexts, v10_part::SYNC)?;
         }
 
         // v4 cursor section.
@@ -688,12 +704,8 @@ impl GpuSnapshotPayload {
             _ => return None,
         };
 
-        // v6 classic-contents section.
-        let n = c.u32()?;
-        for _ in 0..n {
-            let ctx_id = c.u32()?;
-            let len = c.u64()? as usize;
-            payload.classic_contents.push((ctx_id, part(&mut c, len)?));
+        if v10 {
+            kind(&mut c, &mut payload.contexts, v10_part::CONTENT)?;
         }
 
         // v7 displays section.
@@ -881,9 +893,29 @@ fn get_edid_params(c: &mut Cursor) -> Option<EdidParams> {
 mod tests {
     use super::*;
 
+    fn part(tag: u32, key: u64, bytes: Vec<u8>) -> StatePart {
+        let bytes = bytes.into();
+        StatePart { tag, key, bytes }
+    }
+
     #[test]
     fn gpu_snapshot_payload_round_trips() {
-        let payload = GpuSnapshotPayload {
+        let payload = sample();
+        check(&payload, payload.to_bytes());
+    }
+
+    /// A machine suspended by a Limina that wrote v10 resumes: `gpu_section_v10.bin` is `sample`
+    /// as that version's writer left it.
+    #[test]
+    fn gpu_snapshot_payload_reads_v10() {
+        let v10 = include_bytes!("gpu_section_v10.bin");
+        assert_eq!(v10[4..8], 10u32.to_le_bytes());
+        check(&sample(), v10[..].into());
+        assert!(GpuSnapshotPayload::from_bytes(v10[..v10.len() - 3].into()).is_none());
+    }
+
+    fn sample() -> GpuSnapshotPayload {
+        GpuSnapshotPayload {
             ops: vec![
                 GpuJournalEntry {
                     seq: 1,
@@ -945,22 +977,32 @@ mod tests {
                     },
                 },
             ],
-            vkr_journals: vec![(3, vec![0xaa; 24])],
+            contexts: vec![
+                ContextState {
+                    ctx_id: 3,
+                    parts: vec![
+                        part(v10_part::JOURNAL, 0, vec![0xaa; 24]),
+                        part(v10_part::MEMORY, 21, vec![0xc3; 48]),
+                        part(v10_part::SYNC, 0, vec![0x11; 16]),
+                    ],
+                },
+                ContextState {
+                    ctx_id: 9,
+                    parts: vec![part(v10_part::CONTENT, 0, vec![0x42; 32])],
+                },
+            ],
             blob_contents: vec![(7, vec![0x5a; 64].into())],
-            memory_contents: vec![(3, 21, vec![0xc3; 48].into())],
-            sync_states: vec![(3, vec![0x11; 16])],
             cursor: Some(CursorSnapshot {
                 scanout_id: 0,
-                width: 64,
-                height: 64,
+                width: 4,
+                height: 2,
                 hot_x: 4,
                 hot_y: 6,
                 format: 2,
                 x: 800,
                 y: 450,
-                pixels: vec![0x7e; 64 * 64 * 4],
+                pixels: vec![0x7e; 4 * 2 * 4],
             }),
-            classic_contents: vec![(9, vec![0x42; 32].into())],
             scanout_frames: vec![ScanoutFrame {
                 scanout_id: 1,
                 width: 3,
@@ -1025,8 +1067,10 @@ mod tests {
                     enabled: false,
                 },
             ],
-        };
-        let bytes = payload.to_bytes();
+        }
+    }
+
+    fn check(payload: &GpuSnapshotPayload, bytes: MapBuf) {
         let got = GpuSnapshotPayload::from_bytes(bytes).expect("parse");
         assert_eq!(got.ops.len(), 6);
         assert_eq!(got.ops[1].vkr_seq, 41);
@@ -1060,18 +1104,12 @@ mod tests {
             }
             other => panic!("wrong op: {other:?}"),
         }
-        assert_eq!(got.vkr_journals, vec![(3, vec![0xaa; 24])]);
+        assert_eq!(got.contexts, payload.contexts);
         assert_eq!(got.blob_contents, vec![(7, vec![0x5a; 64].into())]);
-        assert_eq!(got.memory_contents, vec![(3, 21, vec![0xc3; 48].into())]);
-        assert_eq!(got.sync_states, vec![(3, vec![0x11; 16])]);
         let cur = got.cursor.expect("cursor state present");
-        assert_eq!(
-            (cur.width, cur.height, cur.hot_x, cur.hot_y),
-            (64, 64, 4, 6)
-        );
+        assert_eq!((cur.width, cur.height, cur.hot_x, cur.hot_y), (4, 2, 4, 6));
         assert_eq!((cur.format, cur.x, cur.y), (2, 800, 450));
-        assert_eq!(cur.pixels, vec![0x7e; 64 * 64 * 4]);
-        assert_eq!(got.classic_contents, vec![(9, vec![0x42; 32].into())]);
+        assert_eq!(cur.pixels, vec![0x7e; 4 * 2 * 4]);
         // v8: the presented pixels are the only copy of a Vulkan compositor's screen, so a
         // silent truncation here is a blank desktop on restore, not a smaller payload.
         assert_eq!(got.scanout_frames, payload.scanout_frames);

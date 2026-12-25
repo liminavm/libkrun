@@ -34,10 +34,9 @@ use log::warn;
 use virglrenderer::abi::{GuestIov, VmmPtr};
 use virglrenderer::config::{CapsetId, Config, PipelineCacheKey};
 use virglrenderer::fence::FenceSink;
-use virglrenderer::ids::{
-    BlobId, ClientFenceId, ContextId, FenceId, ResourceHandle, RingId, RingIdx,
-};
+use virglrenderer::ids::{BlobId, ClientFenceId, ContextId, FenceId, ResourceHandle, RingIdx};
 use virglrenderer::renderer::{BlobDesc, BlobSource, Caching, Error as RendererError, Renderer};
+use virglrenderer::snapshot::{Captured, NotSnapshottable, Part, PartName, PartSink, Rebuilt};
 use virglrenderer::venus::context::{Submitted, Wait};
 use virglrenderer::venus::driver::Answered;
 use virglrenderer::vrend::pipe::TextureTarget;
@@ -45,6 +44,11 @@ use virglrenderer::vrend::proto::{Box3, Format};
 use virglrenderer::vrend::resource::{Args as ClassicArgs, Bind, ResourceFlags};
 use virglrenderer::vrend::transfer;
 
+use crate::rutabaga_core::ContextCaptured;
+use crate::rutabaga_core::ContextNotCaptured;
+use crate::rutabaga_core::ContextPart;
+use crate::rutabaga_core::ContextPartSink;
+use crate::rutabaga_core::ContextRebuilt;
 use crate::rutabaga_core::RutabagaComponent;
 use crate::rutabaga_core::RutabagaContext;
 use crate::rutabaga_core::RutabagaResource;
@@ -455,6 +459,61 @@ impl VirglRenderer {
     }
 }
 
+/// The VMM's sink as the renderer sees it.
+struct Parts<'a>(&'a mut dyn ContextPartSink);
+
+impl PartSink for Parts<'_> {
+    fn part(&mut self, name: PartName, bytes: Vec<u8>) {
+        self.0.part(name.tag, name.key, bytes);
+    }
+    fn part_filled_by(
+        &mut self,
+        name: PartName,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> bool,
+    ) {
+        self.0.part_filled_by(name.tag, name.key, len, fill);
+    }
+}
+
+fn renderers<'a>(parts: &[ContextPart<'a>]) -> Vec<Part<'a>> {
+    let part = |p: &ContextPart<'a>| Part {
+        name: PartName {
+            tag: p.tag,
+            key: p.key,
+        },
+        bytes: p.bytes,
+    };
+    parts.iter().map(part).collect()
+}
+
+fn rebuilt(r: Rebuilt) -> ContextRebuilt {
+    ContextRebuilt {
+        contents: r.contents,
+        contents_lost: r.contents_lost,
+        commands_lost: r.commands_lost,
+    }
+}
+
+impl VirglRenderer {
+    /// One step of a context's rebuild, with its refusal said here.
+    fn restoring<T>(
+        &self,
+        step: &'static str,
+        ctx_id: u32,
+        f: impl FnOnce(&mut Renderer, ContextId) -> Result<T, RendererError>,
+    ) -> Option<T> {
+        let id = ContextId::new(ctx_id)?;
+        match self.r.with(step, |r| f(r, id)).ok()? {
+            Ok(v) => Some(v),
+            Err(why) => {
+                error!("virglrs: ctx {ctx_id}: {step} failed: {why}");
+                None
+            }
+        }
+    }
+}
+
 impl RutabagaComponent for VirglRenderer {
     #[cfg(target_os = "macos")]
     fn surface_port(&self, resource_id: u32) -> RutabagaResult<(u32, SurfaceDesc)> {
@@ -545,23 +604,6 @@ impl RutabagaComponent for VirglRenderer {
         }
     }
 
-    /// `None` is a context with nothing retained, which is deliberately not an empty blob: a VMM
-    /// that stored zero bytes and restored them later would have rebuilt nothing and been told it
-    /// succeeded. Which renderer keeps the journal is the renderer's question, not this one's.
-    fn limina_journal_export(&self, ctx_id: u32) -> Option<Vec<u8>> {
-        let id = ContextId::new(ctx_id)?;
-        self.r
-            .with("journal_export", |r| r.journal_export(id))
-            .inspect_err(|_| {
-                error!(
-                    "virglrs: the renderer is dead; ctx {ctx_id} goes into the snapshot without \
-                     its state, and the resumed guest has no 3D"
-                );
-            })
-            .ok()
-            .flatten()
-    }
-
     fn limina_journal_seq(&self, ctx_id: u32) -> u64 {
         ContextId::new(ctx_id)
             .and_then(|id| {
@@ -577,146 +619,67 @@ impl RutabagaComponent for VirglRenderer {
     /// object it names, so there is no pin for the VMM to release.
     fn limina_journal_unpin(&self, _ctx_id: u32, _key: u64) {}
 
-    fn limina_replay_begin(&self, ctx_id: u32) -> bool {
-        let Some(id) = ContextId::new(ctx_id) else {
-            return false;
-        };
-        matches!(
-            self.r.with("replay_begin", |r| r.replay_begin(id)),
-            Ok(Ok(_))
-        )
-    }
-
-    fn limina_journal_restore(&self, ctx_id: u32, blob: &[u8]) -> bool {
-        let Some(id) = ContextId::new(ctx_id) else {
-            return false;
-        };
-        // A refused journal is reported by the renderer, which names the half that refused it.
-        matches!(
-            self.r
-                .with("journal_restore", |r| r.journal_restore(id, blob)),
-            Ok(Ok(_))
-        )
-    }
-
-    fn limina_journal_replay_upto(&self, ctx_id: u32, upto: u64) -> bool {
-        let Some(id) = ContextId::new(ctx_id) else {
-            return false;
-        };
-        match self.r.with("replay_upto", |r| r.replay_upto(id, upto)) {
-            Ok(Ok(())) => true,
-            Err(_) => false,
-            Ok(Err(why)) => {
-                error!("virglrs: ctx {ctx_id}: replay to {upto} failed: {why}");
-                false
-            }
+    fn limina_context_snapshot(
+        &self,
+        ctx_id: u32,
+        sink: &mut dyn ContextPartSink,
+    ) -> Result<ContextCaptured, ContextNotCaptured> {
+        let id = ContextId::new(ctx_id).ok_or(ContextNotCaptured::NotHere)?;
+        let took = self
+            .r
+            .with("context_snapshot", |r| {
+                r.context_snapshot(id, &mut Parts(sink))
+            })
+            .map_err(|_| ContextNotCaptured::RendererDead)?;
+        match took {
+            Ok(Captured {
+                parts,
+                unread,
+                poisoned,
+            }) => Ok(ContextCaptured {
+                parts,
+                unread,
+                poisoned,
+            }),
+            Err(NotSnapshottable::NoContext) => Err(ContextNotCaptured::NotHere),
+            Err(NotSnapshottable::Native) => Err(ContextNotCaptured::Refused(
+                "a native context's state is the host kernel's",
+            )),
         }
     }
 
-    fn limina_replay_submit(&self, ctx_id: u32, cmd: &mut [u8]) -> bool {
-        let Some(id) = ContextId::new(ctx_id) else {
-            return false;
-        };
-        matches!(
-            self.r
-                .with("venus_replay_cmd", |r| r.venus_replay_cmd(id, cmd)),
-            Ok(Ok(_))
-        )
+    fn limina_context_restore_begin(&self, ctx_id: u32, parts: &[ContextPart<'_>]) -> bool {
+        self.restoring("context_restore_begin", ctx_id, |r, id| {
+            r.context_restore_begin(id, &renderers(parts))
+        })
+        .is_some()
     }
 
-    fn limina_replay_ring_cmd(&self, ctx_id: u32, ring_id: u64, cmd: &mut [u8]) -> bool {
-        let Some(id) = ContextId::new(ctx_id) else {
-            return false;
-        };
-        // Ring 0 is the context's own stream, which `limina_replay_submit` feeds; a journal entry
-        // never names it here, and one that does is refused rather than replayed on the wrong
-        // decoder.
-        let Some(ring) = RingId::new(ring_id) else {
-            return false;
-        };
-        matches!(
-            self.r.with("venus_replay_ring_cmd", |r| r
-                .venus_replay_ring_cmd(id, ring, cmd)),
-            Ok(Ok(_))
-        )
+    fn limina_context_replay_upto(&self, ctx_id: u32, upto: u64) -> bool {
+        self.restoring("replay_upto", ctx_id, |r, id| r.replay_upto(id, upto))
+            .is_some()
     }
 
-    fn limina_replay_end(&self, ctx_id: u32) -> Option<u64> {
-        let id = ContextId::new(ctx_id)?;
-        self.r.with("replay_end", |r| r.replay_end(id)).ok()?.ok()
+    fn limina_context_restore_end(
+        &self,
+        ctx_id: u32,
+        parts: &[ContextPart<'_>],
+    ) -> Option<ContextRebuilt> {
+        self.restoring("context_restore_end", ctx_id, |r, id| {
+            r.context_restore_end(id, &renderers(parts))
+        })
+        .map(rebuilt)
     }
 
-    fn limina_sync_export(&self, ctx_id: u32) -> Option<Vec<u8>> {
-        let id = ContextId::new(ctx_id)?;
-        self.r
-            .with("venus_sync_export", |r| r.venus_sync_export(id))
-            .ok()?
-            .ok()
-    }
-
-    fn limina_sync_restore(&self, ctx_id: u32, data: &[u8]) -> bool {
-        let Some(id) = ContextId::new(ctx_id) else {
-            return false;
-        };
-        matches!(
-            self.r
-                .with("venus_sync_restore", |r| r.venus_sync_restore(id, data)),
-            Ok(Ok(_))
-        )
-    }
-
-    fn limina_memory_census(&self, ctx_id: u32) -> Option<Vec<(u64, u64)>> {
-        let id = ContextId::new(ctx_id)?;
-        let census = self
-            .r
-            .with("venus_memory_census", |r| r.venus_memory_census(id))
-            .ok()?
-            .ok()?;
-        Some(census.into_iter().map(|a| (a.id.0, a.size)).collect())
-    }
-
-    fn limina_memory_read(&self, ctx_id: u32, mem_id: u64, buf: &mut [u8]) -> bool {
-        let Some(id) = ContextId::new(ctx_id) else {
-            return false;
-        };
-        let mem = virglrenderer::venus::cs::ObjectId(mem_id);
-        matches!(
-            self.r
-                .with("venus_memory_read", |r| r.venus_memory_read(id, mem, buf)),
-            Ok(Ok(_))
-        )
-    }
-
-    fn limina_memory_write(&self, ctx_id: u32, mem_id: u64, buf: &[u8]) -> bool {
-        let Some(id) = ContextId::new(ctx_id) else {
-            return false;
-        };
-        let mem = virglrenderer::venus::cs::ObjectId(mem_id);
-        matches!(
-            self.r
-                .with("venus_memory_write", |r| r.venus_memory_write(id, mem, buf)),
-            Ok(Ok(_))
-        )
-    }
-
-    fn limina_classic_content_export(&self, ctx_id: u32) -> Option<Vec<u8>> {
-        let id = ContextId::new(ctx_id)?;
-        self.r
-            .with("vrend_content_export", |r| r.vrend_content_export(id))
-            .ok()
-            .flatten()
-            .map(|(bytes, _)| bytes)
-    }
-
-    fn limina_classic_content_restore(&self, ctx_id: u32, data: &[u8]) -> bool {
-        let Some(id) = ContextId::new(ctx_id) else {
-            return false;
-        };
-        matches!(
-            self.r.with("vrend_content_restore", |r| r
-                .vrend_content_restore(id, data)),
-            Ok(Ok(_))
-        )
+    fn limina_context_restore_contents(
+        &self,
+        ctx_id: u32,
+        parts: &[ContextPart<'_>],
+    ) -> Option<ContextRebuilt> {
+        self.restoring("context_restore_contents", ctx_id, |r, id| {
+            r.context_restore_contents(id, &renderers(parts))
+        })
+        .map(rebuilt)
     }
 
     fn create_fence(&mut self, fence: RutabagaFence) -> RutabagaResult<()> {

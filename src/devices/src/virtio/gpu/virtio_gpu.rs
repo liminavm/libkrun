@@ -28,6 +28,7 @@ use rutabaga_gfx::RUTABAGA_MEM_HANDLE_TYPE_SHM;
 use rutabaga_gfx::RutabagaResult;
 #[cfg(target_os = "macos")]
 use rutabaga_gfx::SurfaceDesc;
+use rutabaga_gfx::{ContextNotCaptured, ContextPart, ContextPartSink};
 use rutabaga_gfx::{
     RUTABAGA_FLAG_PRESENT, RUTABAGA_MAP_CACHE_MASK, ResourceCreate3D, ResourceCreateBlob, Rutabaga,
     RutabagaBuilder, RutabagaFence, RutabagaFenceHandler, RutabagaFromRawDescriptor, RutabagaIovec,
@@ -44,7 +45,7 @@ use utils::worker_message::WorkerMessage;
 use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use super::ext::ExtSnapshot;
-use super::journal::{GpuJournal, GpuJournalOp};
+use super::journal::{ContextState, GpuJournal, GpuJournalOp, StatePart};
 use super::trace::GpuTraceStats;
 use super::{GpuError, Result};
 use crate::display::{DisplayInfo, DisplayInfoEdid, EdidParams, edid_bytes, query_displays};
@@ -492,6 +493,31 @@ struct VirtioGpuResource {
     /// presents nor copy it, and the guest waits for its rendering before it flushes.
     #[cfg(target_os = "macos")]
     extension_surface: bool,
+}
+
+/// A context's parts on their way into the snapshot.
+struct Parts<'a>(&'a mut Vec<StatePart>);
+
+impl ContextPartSink for Parts<'_> {
+    fn part(&mut self, tag: u32, key: u64, bytes: Vec<u8>) {
+        let bytes = bytes.into();
+        self.0.push(StatePart { tag, key, bytes });
+    }
+
+    /// Into a mapping of its own: these run to hundreds of MB, which the heap would keep.
+    fn part_filled_by(
+        &mut self,
+        tag: u32,
+        key: u64,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> bool,
+    ) {
+        let mut bytes = MapBuf::zeroed(len);
+        if fill(&mut bytes) {
+            let bytes = bytes.into();
+            self.0.push(StatePart { tag, key, bytes });
+        }
+    }
 }
 
 impl VirtioGpuResource {
@@ -1674,26 +1700,19 @@ impl<B: DisplayContext> VirtioGpu<B> {
 
         let mut payload = super::journal::GpuSnapshotPayload {
             ops: Vec::new(),
-            vkr_journals: Vec::new(),
+            contexts: Vec::new(),
             blob_contents: Vec::new(),
-            memory_contents: Vec::new(),
-            sync_states: Vec::new(),
             cursor: self.cursor_state.clone(),
-            classic_contents: Vec::new(),
             displays: self.displays.to_vec(),
             scanout_frames: self.capture_scanout_frames(),
             ext: Default::default(),
         };
 
-        let mut ctxs: Vec<(u32, u32)> = Vec::new();
+        let mut ctxs: Vec<u32> = Vec::new();
         let mut mapped: Vec<u32> = Vec::new();
         for e in self.journal.entries() {
             match &e.op {
-                GpuJournalOp::CtxCreate {
-                    ctx_id,
-                    context_init,
-                    ..
-                } => ctxs.push((*ctx_id, *context_init)),
+                GpuJournalOp::CtxCreate { ctx_id, .. } => ctxs.push(*ctx_id),
                 GpuJournalOp::MapBlob { resource_id, .. } => mapped.push(*resource_id),
                 _ => {}
             }
@@ -1704,73 +1723,48 @@ impl<B: DisplayContext> VirtioGpu<B> {
             });
         }
 
-        for (ctx_id, context_init) in ctxs {
-            // Task #19: classic contexts export their vrend journal through the SAME
-            // FFI (routed by context type, same VKJR wire format). Venus-only state
-            // (sync objects, device memories) is gated on the recorded capset.
-            let is_venus = (context_init & 0xff) == 4; // VIRTGPU_DRM_CAPSET_VENUS
-            match self
-                .rutabaga
-                .as_ref()
-                .and_then(|r| r.limina_journal_export(ctx_id))
-            {
-                Some(bytes) => payload.vkr_journals.push((ctx_id, bytes)),
-                // Normal for journal-less contexts (the kernel's ctx 1, VREND_JOURNAL=0).
-                None => {
-                    debug!("gpu snapshot: no wire journal for ctx {ctx_id}");
-                    continue;
-                }
-            }
-            if !is_venus {
-                // P2: the classic analogue of the venus memory capture below — a
-                // texture uploaded once (icon atlas, glyph cache) has its only copy
-                // in the host GL object; without this the restored world is
-                // structurally sound but shows gray blocks.
-                match self
-                    .rutabaga
-                    .as_ref()
-                    .and_then(|r| r.limina_classic_content_export(ctx_id))
-                {
-                    Some(bytes) => payload.classic_contents.push((ctx_id, bytes.into())),
-                    None => warn!("gpu snapshot: content export failed for classic ctx {ctx_id}"),
-                }
-                continue;
-            }
-            // P2.1: fence status + timeline semaphore counter values (opaque vkr
-            // blob) for the restore-time sync fast-forward.
-            match self
-                .rutabaga
-                .as_ref()
-                .and_then(|r| r.limina_sync_export(ctx_id))
-            {
-                Some(bytes) => payload.sync_states.push((ctx_id, bytes)),
-                None => warn!("gpu snapshot: sync export failed for venus ctx {ctx_id}"),
-            }
-            // P2: every capturable VkDeviceMemory's raw bytes. The census excludes
-            // map_ptr-exported blobs (the mapped-blob loop below captures those) and
-            // imports (they alias another storage); what remains — textures, render
-            // targets, non-staging buffers — lives only in host heaps.
-            let Some(census) = self
-                .rutabaga
-                .as_ref()
-                .and_then(|r| r.limina_memory_census(ctx_id))
-            else {
-                warn!("gpu snapshot: memory census failed for venus ctx {ctx_id}");
-                continue;
+        // What of a context makes it up is the renderer's to know: it hands over parts, and this
+        // stores them. A context it has nothing of is not in the payload, and is not rebuilt.
+        let mut unread = 0u32;
+        for ctx_id in ctxs {
+            let Some(rutabaga) = self.rutabaga.as_ref() else {
+                break;
             };
-            for (mem_id, size) in census {
-                let mut bytes = MapBuf::zeroed(size as usize);
-                if self
-                    .rutabaga
-                    .as_ref()
-                    .is_some_and(|r| r.limina_memory_read(ctx_id, mem_id, &mut bytes))
-                {
-                    payload.memory_contents.push((ctx_id, mem_id, bytes.into()));
-                } else {
-                    warn!(
-                        "gpu snapshot: content read failed for ctx {ctx_id} mem {mem_id} ({size} bytes)"
-                    );
+            let mut state = ContextState {
+                ctx_id,
+                parts: Vec::new(),
+            };
+            match rutabaga.limina_context_snapshot(ctx_id, &mut Parts(&mut state.parts)) {
+                Ok(took) => {
+                    unread += took.unread;
+                    if took.unread > 0 {
+                        warn!(
+                            "gpu snapshot: ctx {ctx_id}: {} pieces of its contents could not be \
+                             read and are not in the snapshot",
+                            took.unread
+                        );
+                    }
+                    if took.poisoned {
+                        warn!(
+                            "gpu snapshot: ctx {ctx_id} had stopped on a bad command before the \
+                             snapshot; the program behind it may not go on after the resume"
+                        );
+                    }
                 }
+                // Another component's, or an extension's, which has its own section.
+                Err(ContextNotCaptured::NotHere) => {
+                    debug!("gpu snapshot: ctx {ctx_id} is not the renderer's")
+                }
+                Err(ContextNotCaptured::Refused(why)) => {
+                    error!("gpu snapshot: ctx {ctx_id} goes in without its state: {why}")
+                }
+                Err(ContextNotCaptured::RendererDead) => error!(
+                    "gpu snapshot: the renderer is dead; ctx {ctx_id} goes in without its state, \
+                     and the resumed guest has no 3D"
+                ),
+            }
+            if !state.parts.is_empty() {
+                payload.contexts.push(state);
             }
         }
 
@@ -1781,21 +1775,15 @@ impl<B: DisplayContext> VirtioGpu<B> {
             }
         }
 
-        let content_bytes: usize = payload
-            .memory_contents
-            .iter()
-            .map(|(_, _, b)| b.len())
-            .sum();
-        let classic_bytes: usize = payload.classic_contents.iter().map(|(_, b)| b.len()).sum();
+        let parts = || payload.contexts.iter().flat_map(|c| &c.parts);
         info!(
-            "gpu snapshot: {} ops, {} vkr journals, {} blob contents, {} memory contents ({} MiB), {} classic contents ({} MiB)",
+            "gpu snapshot: {} ops, {} contexts in {} parts ({} MiB, {unread} unread), {} blob \
+             contents",
             payload.ops.len(),
-            payload.vkr_journals.len(),
+            payload.contexts.len(),
+            parts().count(),
+            parts().map(|p| p.bytes.len()).sum::<usize>() >> 20,
             payload.blob_contents.len(),
-            payload.memory_contents.len(),
-            content_bytes >> 20,
-            payload.classic_contents.len(),
-            classic_bytes >> 20
         );
         Some(
             payload.to_bytes_with(ext.map_or(0, ExtSnapshot::content_len), |buf| {
@@ -1824,12 +1812,9 @@ impl<B: DisplayContext> VirtioGpu<B> {
 
         let GpuSnapshotPayload {
             mut ops,
-            vkr_journals,
+            contexts,
             blob_contents,
-            memory_contents,
-            sync_states,
             cursor,
-            classic_contents,
             displays,
             scanout_frames,
             ext: _,
@@ -1859,17 +1844,22 @@ impl<B: DisplayContext> VirtioGpu<B> {
             }
         }
 
-        // The journal is the renderer's, and opaque here: we hold the bytes, hand them back at
-        // replay_begin, and say how far to get. Its format, its per-command classes and the
-        // routing of a ring-stream entry to its ring are all facts about a renderer this layer
-        // does not otherwise model, and the classic and venus journals do not even share a
-        // format. Parsing it here meant re-deciding all of that on every renderer change, and
-        // deciding it WRONG was indistinguishable from a stale reference (see the drop histogram
-        // this replaced: it sorted losses into classes libkrun was not positioned to judge).
-        let journaled: HashMap<u32, &[u8]> = vkr_journals
+        // A context's parts are the renderer's, and opaque here: this holds the bytes, hands them
+        // back, and says how far to get in the journal among them. In the order the contexts
+        // were made.
+        let contexts: Vec<(u32, Vec<ContextPart<'_>>)> = contexts
             .iter()
-            .map(|(c, b)| (*c, b.as_slice()))
+            .map(|c| {
+                let parts = c.parts.iter().map(|p| ContextPart {
+                    tag: p.tag,
+                    key: p.key,
+                    bytes: &p.bytes,
+                });
+                (c.ctx_id, parts.collect())
+            })
             .collect();
+        let rebuilding: HashMap<u32, &[ContextPart<'_>]> =
+            contexts.iter().map(|(id, p)| (*id, &p[..])).collect();
         let contents: HashMap<u32, &[u8]> =
             blob_contents.iter().map(|(id, b)| (*id, &b[..])).collect();
 
@@ -1881,25 +1871,6 @@ impl<B: DisplayContext> VirtioGpu<B> {
         // Blob contents put back at their creates, and those that could not be: the blob half of
         // the content path, which a compositor allocating only blobs exercises alone.
         let mut blob_contents = (0u32, 0u32);
-        // Advance ctx's journal to `fence` (u64::MAX = to the end). The renderer holds the
-        // cursor, because it holds the journal.
-        macro_rules! journal_upto {
-            ($ctx:expr, $fence:expr) => {
-                if journaled.contains_key(&$ctx)
-                    && !self
-                        .rutabaga
-                        .as_ref()
-                        .is_some_and(|r| r.limina_journal_replay_upto($ctx, $fence))
-                {
-                    error!(
-                        "gpu restore: journal_replay_upto ctx={} fence={} failed",
-                        $ctx, $fence
-                    );
-                    op_failed += 1;
-                }
-            };
-        }
-
         for entry in &mut ops {
             // GENERATION REBASE (the 2nd-resume disk of the journal): a CreateBlob's
             // vkr_seq fence is meaningful only against the wire journal that recorded it.
@@ -1924,42 +1895,16 @@ impl<B: DisplayContext> VirtioGpu<B> {
                         error!("gpu restore: create_context {ctx_id} failed");
                         return false;
                     }
-                    // Only venus contexts (the ones with a wire journal) have vkr state to
-                    // replay into; the kernel's virgl/none context has nothing host-side.
-                    // The create is proxied to the (same-process) render-server thread and
-                    // applies asynchronously, so the vkr context may not exist yet — poll.
-                    // Each FFI call takes/releases the renderer lock, letting the server in.
-                    if let Some(bytes) = journaled.get(ctx_id) {
-                        let mut began = false;
-                        for _ in 0..2000 {
-                            if self
-                                .rutabaga
-                                .as_ref()
-                                .is_some_and(|r| r.limina_replay_begin(*ctx_id))
-                            {
-                                began = true;
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                        if !began {
-                            error!("gpu restore: replay_begin {ctx_id} failed (2s timeout)");
-                            return false;
-                        }
-                        // Hand the renderer its own journal back. It is stored, not replayed:
-                        // nothing is fed until a fence below says how far to go, because what
-                        // the entries name is created on THIS side as the loop walks on.
-                        if !self
+                    // Nothing runs yet: a fence below says how far to go, because what the
+                    // journal names is created on this side as the loop walks on.
+                    if let Some(parts) = rebuilding.get(ctx_id)
+                        && !self
                             .rutabaga
                             .as_ref()
-                            .is_some_and(|r| r.limina_journal_restore(*ctx_id, bytes))
-                        {
-                            error!(
-                                "gpu restore: journal_restore {ctx_id} refused ({} bytes)",
-                                bytes.len()
-                            );
-                            return false;
-                        }
+                            .is_some_and(|r| r.limina_context_restore_begin(*ctx_id, parts))
+                    {
+                        error!("gpu restore: ctx {ctx_id}: its state was refused");
+                        return false;
                     }
                 }
                 GpuJournalOp::CreateBlob {
@@ -1971,7 +1916,18 @@ impl<B: DisplayContext> VirtioGpu<B> {
                     size,
                     backing,
                 } => {
-                    journal_upto!(*ctx_id, entry.vkr_seq);
+                    if rebuilding.contains_key(ctx_id)
+                        && !self
+                            .rutabaga
+                            .as_ref()
+                            .is_some_and(|r| r.limina_context_replay_upto(*ctx_id, entry.vkr_seq))
+                    {
+                        error!(
+                            "gpu restore: ctx {ctx_id}: replay to fence {} failed",
+                            entry.vkr_seq
+                        );
+                        op_failed += 1;
+                    }
                     debug!(
                         "gpu restore: CREATE_BLOB res {resource_id} ctx {ctx_id} blob_id {blob_id} fence {}",
                         entry.vkr_seq
@@ -1989,8 +1945,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
                     // Rebase the fence into the new journal's epoch (see the loop head):
                     // journal_vkr_seq is the new journal's last-assigned seq — everything
                     // this fence fed has just re-recorded, so this IS the old fence's
-                    // position translated. Journaled contexts only.
-                    if journaled.contains_key(ctx_id) {
+                    // position translated. Contexts being rebuilt only.
+                    if rebuilding.contains_key(ctx_id) {
                         rebased_fence = Some(self.journal_vkr_seq(*ctx_id));
                     }
                     if self
@@ -2114,101 +2070,64 @@ impl<B: DisplayContext> VirtioGpu<B> {
             }
         }
 
-        // Drain each context's remaining wire entries, restore its device-memory
-        // contents (the allocs exist now, and the rings — which consume parked
-        // commands the moment they start — haven't started yet), then start the
-        // rings. A failed content write is recoverable in the same sense as a journal
-        // entry the renderer could not rebuild: the memory whose alloc was dropped is
-        // garbage-if-accessed either way.
-        let ctxs: Vec<u32> = journaled.keys().copied().collect();
-        let mut content_failed = 0u32;
-        for ctx_id in ctxs {
-            journal_upto!(ctx_id, u64::MAX);
-            for (mem_ctx, mem_id, bytes) in &memory_contents {
-                if *mem_ctx != ctx_id {
-                    continue;
-                }
-                if !self
-                    .rutabaga
-                    .as_ref()
-                    .is_some_and(|r| r.limina_memory_write(ctx_id, *mem_id, bytes))
-                {
-                    content_failed += 1;
-                    debug!(
-                        "gpu restore: content write failed for ctx {ctx_id} mem {mem_id} ({} bytes)",
-                        bytes.len()
-                    );
-                }
-            }
-            // P2.1: fast-forward the context's sync objects (fences, timeline +
-            // binary semaphores) to their retired pre-suspend state BEFORE the
-            // rings start — a started ring may immediately consume a guest wait
-            // rooted in the pre-suspend epoch (the mutter WSI-semaphore wedge).
-            if let Some((_, blob)) = sync_states.iter().find(|(c, _)| *c == ctx_id)
-                && !self
-                    .rutabaga
-                    .as_ref()
-                    .is_some_and(|r| r.limina_sync_restore(ctx_id, blob))
-            {
-                warn!("gpu restore: sync fast-forward failed for ctx {ctx_id}");
-            }
-            // A dropped command is state the guest holds and the host lost: the restore fails
-            // here, rather than at the first frame that touches what was lost. The renderer has
-            // named each one in its log.
+        // Finish each context: the rest of its journal, then what must be in place before its
+        // rings start. Contents that did not go in leave an object blank; a command that was
+        // dropped is state the guest holds and the host lost, so it fails the restore here rather
+        // than at the first frame that touches it. The renderer names each one in its log.
+        for (ctx_id, parts) in &contexts {
             match self
                 .rutabaga
                 .as_ref()
-                .and_then(|r| r.limina_replay_end(ctx_id))
+                .and_then(|r| r.limina_context_restore_end(*ctx_id, parts))
             {
-                Some(0) => {}
-                Some(dropped) => {
-                    error!("gpu restore: ctx {ctx_id}: the replay dropped {dropped} commands");
-                    op_failed += 1;
+                Some(done) => {
+                    if done.contents_lost > 0 {
+                        warn!(
+                            "gpu restore: ctx {ctx_id}: {} pieces of its contents were not put \
+                             back ({} were)",
+                            done.contents_lost, done.contents
+                        );
+                    }
+                    if done.commands_lost > 0 {
+                        error!(
+                            "gpu restore: ctx {ctx_id}: the replay dropped {} commands",
+                            done.commands_lost
+                        );
+                        op_failed += 1;
+                    }
                 }
                 None => {
-                    error!("gpu restore: replay_end {ctx_id} failed");
+                    error!("gpu restore: ctx {ctx_id}: its rebuild did not finish");
                     op_failed += 1;
                 }
             }
         }
-        if content_failed > 0 {
-            warn!(
-                "gpu restore: {content_failed} of {} memory-content writes failed (allocs \
-                 whose replay was dropped — garbage-if-accessed before and after)",
-                memory_contents.len()
-            );
-        }
 
-        // Task #19 phase C (classic content + scanout): the wire replay above re-created the
-        // vrend object world; now put the classic pixels back (P2, below) and re-bind the
-        // classic scanouts.
-        //
-        // There used to be a guest-shadow re-upload here as well: a full-box transfer_write
-        // per backed classic resource, from the guest backing store in restored RAM. P2
-        // superseded it and it was doing harm on its own — the box comes from the resource's
-        // CREATE dimensions, so vrend refuses every resource whose backing does not span the
-        // whole surface (`resource_contains_box` / `check_iov_bounds`), 61-97 per restore on a
-        // poke VM and 244 on the dogfood Mac. Those refusals were counted as lost content,
-        // which is what the loss ledger is for, so a healthy restore reported hundreds of
-        // blank resources. Measured: P2 exports 194 resources and skips 0, restores 194 and
-        // drops 0, across 7 contexts — it is the account, and this loop was noise on top of it.
+        // With every context rebuilt, what their resources held goes back, including the textures
+        // whose only copy was the host's (icon atlases, glyph caches). Then the classic scanouts
+        // are bound again, so that the first frame is composited from restored contents.
         {
-            let mut p2_failures = 0u32;
-            // P2: the authoritative classic bytes, read back from the host GL objects at
-            // snapshot — including the textures whose only copy lived there (icon atlases,
-            // glyph caches, corner masks: the gray-blocks class). Runs BEFORE the scanout
-            // flips so the first presented frame composites from restored content.
-            for (ctx_id, blob) in &classic_contents {
-                if !self
+            let mut held = 0u32;
+            let mut failed = 0u32;
+            for (ctx_id, parts) in &contexts {
+                match self
                     .rutabaga
                     .as_ref()
-                    .is_some_and(|r| r.limina_classic_content_restore(*ctx_id, blob))
+                    .and_then(|r| r.limina_context_restore_contents(*ctx_id, parts))
                 {
-                    p2_failures += 1;
-                    warn!(
-                        "gpu restore: classic content restore failed for ctx {ctx_id} ({} bytes)",
-                        blob.len()
-                    );
+                    Some(done) if done.contents_lost > 0 => {
+                        failed += 1;
+                        warn!(
+                            "gpu restore: ctx {ctx_id}: {} pieces of its contents were not put \
+                             back ({} were)",
+                            done.contents_lost, done.contents
+                        );
+                    }
+                    Some(done) => held += u32::from(done.contents > 0),
+                    None => {
+                        failed += 1;
+                        warn!("gpu restore: ctx {ctx_id}: its resources come back blank");
+                    }
                 }
             }
             let mut flips = 0u32;
@@ -2323,17 +2242,10 @@ impl<B: DisplayContext> VirtioGpu<B> {
                 info!("gpu restore: re-presented {restored_frames} saved scanout frame(s)");
             }
 
-            if p2_failures > 0 {
-                warn!(
-                    "gpu restore: classic content restore FAILED for {p2_failures} context(s) — \
-                     their resources come back with no content until something repaints them"
-                );
-            }
-            if flips > 0 || !classic_contents.is_empty() {
+            if flips > 0 || held > 0 || failed > 0 {
                 info!(
-                    "gpu restore: classic content restored ({} contexts, {p2_failures} failed), \
-                     {flips} scanout flips",
-                    classic_contents.len()
+                    "gpu restore: resource content restored ({held} contexts, {failed} failed), \
+                     {flips} scanout flips"
                 );
             }
         }
