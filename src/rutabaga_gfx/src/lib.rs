@@ -46,3 +46,5 @@ pub use crate::virgl_renderer::republish_iosurface;
 /// The key virglrs signs the pipeline-cache data it hands a guest with; see
 /// [`RutabagaBuilder::set_pipeline_cache_key`].
 pub use virglrenderer::config::PipelineCacheKey;
+/// What the renderer tells the VMM of beside fences; see [`RutabagaBuilder::set_renderer_callbacks`].
+pub use virglrenderer::embedder::Callbacks as RendererCallbacks;

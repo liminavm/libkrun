@@ -2824,6 +2824,14 @@ impl GpuDevice {
         self
     }
 
+    /// limina: what the renderer tells the VMM of beside fences: the surfaces it mints, the
+    /// copies it needs made, the video it decodes. Without them surfaces are minted global.
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    pub fn renderer_callbacks(mut self, callbacks: devices::virtio::RendererCallbacks) -> Self {
+        self.backend_config.set_renderer_callbacks(callbacks);
+        self
+    }
+
     /// limina: offer the native-context extension (`devices::virtio::gpu::ext`), served by
     /// `ext`, with an arena window of `arena_window` bytes of guest-physical space.
     #[cfg_attr(feature = "ffi", ffier(skip))]

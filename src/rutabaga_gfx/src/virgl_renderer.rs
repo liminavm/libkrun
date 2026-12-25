@@ -33,6 +33,7 @@ use log::warn;
 
 use virglrenderer::abi::{GuestIov, VmmPtr};
 use virglrenderer::config::{CapsetId, Config, PipelineCacheKey};
+use virglrenderer::embedder::{Callbacks, Embedder};
 use virglrenderer::fence::FenceSink;
 use virglrenderer::ids::{BlobId, ClientFenceId, ContextId, FenceId, ResourceHandle, RingIdx};
 use virglrenderer::renderer::{BlobDesc, BlobSource, Caching, Error as RendererError, Renderer};
@@ -373,6 +374,7 @@ impl VirglRenderer {
         fence_handler: RutabagaFenceHandler,
         _render_server_fd: Option<SafeDescriptor>,
         pipeline_cache_key: Option<PipelineCacheKey>,
+        callbacks: Callbacks,
     ) -> RutabagaResult<Box<dyn RutabagaComponent>> {
         if cfg!(debug_assertions) {
             let ret = unsafe { libc::dup2(libc::STDOUT_FILENO, libc::STDERR_FILENO) };
@@ -409,7 +411,11 @@ impl VirglRenderer {
         // No context factory: limina has no GL of its own to lend, so vrend opens the renderer's
         // own surfaceless display. The factory arm is for an embedder that draws the scanout
         // itself and needs the texture names to be names in its own share group.
-        match Renderer::new(Box::new(Fences(fence_handler)), config, None) {
+        let embedder = Embedder {
+            callbacks,
+            ..Embedder::new(Box::new(Fences(fence_handler)))
+        };
+        match Renderer::new(embedder, config) {
             Ok(r) => Ok(Box::new(VirglRenderer {
                 r: std::sync::Arc::new(Guarded::new(r)),
             })),
