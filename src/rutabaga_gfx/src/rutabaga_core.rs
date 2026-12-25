@@ -59,6 +59,61 @@ pub struct RutabagaResource {
     pub mapping: Option<MemoryMapping>,
 }
 
+/// limina: one part of a context's state, as it went into a snapshot. `tag` and `key` are the
+/// renderer's name for it.
+#[derive(Clone, Copy, Debug)]
+pub struct ContextPart<'a> {
+    pub tag: u32,
+    pub key: u64,
+    pub bytes: &'a [u8],
+}
+
+/// limina: where the parts of a context's state go as they are taken.
+pub trait ContextPartSink {
+    /// A part the renderer has already made.
+    fn part(&mut self, tag: u32, key: u64, bytes: Vec<u8>);
+    /// A part of `len` bytes that `fill` writes into the sink's memory, kept only if it answers
+    /// true.
+    fn part_filled_by(
+        &mut self,
+        tag: u32,
+        key: u64,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> bool,
+    );
+}
+
+/// limina: what a snapshot took of a context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextCaptured {
+    /// Zero is a context with nothing to rebuild.
+    pub parts: u32,
+    /// Pieces of its contents that could not be read.
+    pub unread: u32,
+    /// The guest's own commands had ended the context before the snapshot.
+    pub poisoned: bool,
+}
+
+/// limina: why a snapshot has nothing of a context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextNotCaptured {
+    /// The renderer does not have it: another component's, or none's.
+    NotHere,
+    /// Its state is out of the renderer's reach, for the reason given.
+    Refused(&'static str),
+    /// The renderer panicked earlier, and answers nothing.
+    RendererDead,
+}
+
+/// limina: what one step of a context's rebuild put back, and what it did not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextRebuilt {
+    pub contents: u32,
+    pub contents_lost: u32,
+    /// Journaled commands: the guest holds what they made.
+    pub commands_lost: u64,
+}
+
 /// A RutabagaComponent is a building block of the Virtual Graphics Interface (VGI).  Each component
 /// on it's own is sufficient to virtualize graphics on many Google products.  These components wrap
 /// libraries like gfxstream or virglrenderer, and Rutabaga's own 2D and cross-domain prototype
@@ -92,64 +147,49 @@ pub trait RutabagaComponent {
     /// component that decodes synchronously or not at all. Renderer-thread-only.
     fn limina_settle_video(&self) {}
 
-    /// limina M9.3 P1 snapshot-replay hooks (virglrenderer implements them; every
-    /// other component returns the do-nothing defaults). All renderer-thread-only.
-    fn limina_journal_export(&self, _ctx_id: u32) -> Option<Vec<u8>> {
-        None
-    }
-    fn limina_journal_unpin(&self, _ctx_id: u32, _key: u64) {}
-
+    /// limina: a context's place in its own journal, for the VMM to fence what it creates beside
+    /// it. Renderer-thread-only, like the snapshot hooks below; every component but the renderer
+    /// takes the do-nothing defaults.
     fn limina_journal_seq(&self, _ctx_id: u32) -> u64 {
         0
     }
-    fn limina_replay_begin(&self, _ctx_id: u32) -> bool {
-        false
-    }
-    /// Hand a context its whole journal, opaque. Stored, not replayed: the fences below say
-    /// how far to get, because what the entries name is created on the VMM's side.
-    fn limina_journal_restore(&self, _ctx_id: u32, _blob: &[u8]) -> bool {
-        false
-    }
-    /// Advance a restored journal to `upto` (u64::MAX = to the end). False means the feed
-    /// could not run; entries the renderer could not rebuild are its own to name and report.
-    fn limina_journal_replay_upto(&self, _ctx_id: u32, _upto: u64) -> bool {
-        false
-    }
-    fn limina_replay_submit(&self, _ctx_id: u32, _cmd: &mut [u8]) -> bool {
-        false
-    }
-    fn limina_replay_ring_cmd(&self, _ctx_id: u32, _ring_id: u64, _cmd: &mut [u8]) -> bool {
-        false
-    }
-    /// limina: finishes a context's rebuild; `Some` with how many retained commands it dropped.
-    fn limina_replay_end(&self, _ctx_id: u32) -> Option<u64> {
-        None
-    }
+    fn limina_journal_unpin(&self, _ctx_id: u32, _key: u64) {}
 
-    /// limina M9.3 P2: device-memory content capture (virglrenderer implements).
-    fn limina_memory_census(&self, _ctx_id: u32) -> Option<Vec<(u64, u64)>> {
+    /// limina: take one context's state as named parts, which mean something only to the renderer.
+    fn limina_context_snapshot(
+        &self,
+        _ctx_id: u32,
+        _sink: &mut dyn ContextPartSink,
+    ) -> Result<ContextCaptured, ContextNotCaptured> {
+        Err(ContextNotCaptured::NotHere)
+    }
+    /// limina: begin rebuilding a fresh context from its parts. Nothing runs until
+    /// `limina_context_replay_upto` says how far, because what the journal names is created on the
+    /// VMM's side.
+    fn limina_context_restore_begin(&self, _ctx_id: u32, _parts: &[ContextPart<'_>]) -> bool {
+        false
+    }
+    /// limina: advance a context's journal to `upto`. False means the feed could not run; commands
+    /// the renderer could not use are its own to name, and are counted at the end.
+    fn limina_context_replay_upto(&self, _ctx_id: u32, _upto: u64) -> bool {
+        false
+    }
+    /// limina: run the rest of the journal, put back what must be there before the context goes
+    /// on, and let it go on. `None` if it could not be done.
+    fn limina_context_restore_end(
+        &self,
+        _ctx_id: u32,
+        _parts: &[ContextPart<'_>],
+    ) -> Option<ContextRebuilt> {
         None
     }
-    /// limina M9.3 P2.1: sync-object fast-forward (virglrenderer implements).
-    fn limina_sync_export(&self, _ctx_id: u32) -> Option<Vec<u8>> {
+    /// limina: put back what a context's resources held, once every context has been rebuilt.
+    fn limina_context_restore_contents(
+        &self,
+        _ctx_id: u32,
+        _parts: &[ContextPart<'_>],
+    ) -> Option<ContextRebuilt> {
         None
-    }
-    fn limina_sync_restore(&self, _ctx_id: u32, _data: &[u8]) -> bool {
-        false
-    }
-    fn limina_memory_read(&self, _ctx_id: u32, _mem_id: u64, _buf: &mut [u8]) -> bool {
-        false
-    }
-    fn limina_memory_write(&self, _ctx_id: u32, _mem_id: u64, _buf: &[u8]) -> bool {
-        false
-    }
-    /// limina task #19 P2: classic host-side resource content capture/restore
-    /// (virglrenderer implements; opaque blob).
-    fn limina_classic_content_export(&self, _ctx_id: u32) -> Option<Vec<u8>> {
-        None
-    }
-    fn limina_classic_content_restore(&self, _ctx_id: u32, _data: &[u8]) -> bool {
-        false
     }
 
     /// Implementations must create a fence that represents the completion of prior work.  This is
@@ -744,12 +784,13 @@ impl Rutabaga {
         }
     }
 
-    /// limina M9.3 P1: snapshot-replay passthroughs to the default component
-    /// (virglrenderer). Renderer-thread-only, like the dump above.
-    pub fn limina_journal_export(&self, ctx_id: u32) -> Option<Vec<u8>> {
+    /// limina: the snapshot hooks, on the default component. Renderer-thread-only, like the dump
+    /// above. See [`RutabagaComponent`].
+    pub fn limina_journal_seq(&self, ctx_id: u32) -> u64 {
         self.components
             .get(&self.default_component)
-            .and_then(|c| c.limina_journal_export(ctx_id))
+            .map(|c| c.limina_journal_seq(ctx_id))
+            .unwrap_or(0)
     }
 
     pub fn limina_journal_unpin(&self, ctx_id: u32, key: u64) {
@@ -758,87 +799,47 @@ impl Rutabaga {
         }
     }
 
-    pub fn limina_journal_seq(&self, ctx_id: u32) -> u64 {
+    pub fn limina_context_snapshot(
+        &self,
+        ctx_id: u32,
+        sink: &mut dyn ContextPartSink,
+    ) -> Result<ContextCaptured, ContextNotCaptured> {
         self.components
             .get(&self.default_component)
-            .map(|c| c.limina_journal_seq(ctx_id))
-            .unwrap_or(0)
+            .ok_or(ContextNotCaptured::NotHere)?
+            .limina_context_snapshot(ctx_id, sink)
     }
 
-    pub fn limina_journal_restore(&self, ctx_id: u32, blob: &[u8]) -> bool {
+    pub fn limina_context_restore_begin(&self, ctx_id: u32, parts: &[ContextPart<'_>]) -> bool {
         self.components
             .get(&self.default_component)
-            .is_some_and(|c| c.limina_journal_restore(ctx_id, blob))
-    }
-    pub fn limina_journal_replay_upto(&self, ctx_id: u32, upto: u64) -> bool {
-        self.components
-            .get(&self.default_component)
-            .is_some_and(|c| c.limina_journal_replay_upto(ctx_id, upto))
-    }
-    pub fn limina_replay_begin(&self, ctx_id: u32) -> bool {
-        self.components
-            .get(&self.default_component)
-            .is_some_and(|c| c.limina_replay_begin(ctx_id))
+            .is_some_and(|c| c.limina_context_restore_begin(ctx_id, parts))
     }
 
-    pub fn limina_replay_submit(&self, ctx_id: u32, cmd: &mut [u8]) -> bool {
+    pub fn limina_context_replay_upto(&self, ctx_id: u32, upto: u64) -> bool {
         self.components
             .get(&self.default_component)
-            .is_some_and(|c| c.limina_replay_submit(ctx_id, cmd))
+            .is_some_and(|c| c.limina_context_replay_upto(ctx_id, upto))
     }
 
-    pub fn limina_replay_ring_cmd(&self, ctx_id: u32, ring_id: u64, cmd: &mut [u8]) -> bool {
+    pub fn limina_context_restore_end(
+        &self,
+        ctx_id: u32,
+        parts: &[ContextPart<'_>],
+    ) -> Option<ContextRebuilt> {
         self.components
             .get(&self.default_component)
-            .is_some_and(|c| c.limina_replay_ring_cmd(ctx_id, ring_id, cmd))
+            .and_then(|c| c.limina_context_restore_end(ctx_id, parts))
     }
 
-    pub fn limina_replay_end(&self, ctx_id: u32) -> Option<u64> {
+    pub fn limina_context_restore_contents(
+        &self,
+        ctx_id: u32,
+        parts: &[ContextPart<'_>],
+    ) -> Option<ContextRebuilt> {
         self.components
             .get(&self.default_component)
-            .and_then(|c| c.limina_replay_end(ctx_id))
-    }
-
-    pub fn limina_sync_export(&self, ctx_id: u32) -> Option<Vec<u8>> {
-        self.components
-            .get(&self.default_component)
-            .and_then(|c| c.limina_sync_export(ctx_id))
-    }
-
-    pub fn limina_sync_restore(&self, ctx_id: u32, data: &[u8]) -> bool {
-        self.components
-            .get(&self.default_component)
-            .is_some_and(|c| c.limina_sync_restore(ctx_id, data))
-    }
-
-    pub fn limina_memory_census(&self, ctx_id: u32) -> Option<Vec<(u64, u64)>> {
-        self.components
-            .get(&self.default_component)
-            .and_then(|c| c.limina_memory_census(ctx_id))
-    }
-
-    pub fn limina_memory_read(&self, ctx_id: u32, mem_id: u64, buf: &mut [u8]) -> bool {
-        self.components
-            .get(&self.default_component)
-            .is_some_and(|c| c.limina_memory_read(ctx_id, mem_id, buf))
-    }
-
-    pub fn limina_memory_write(&self, ctx_id: u32, mem_id: u64, buf: &[u8]) -> bool {
-        self.components
-            .get(&self.default_component)
-            .is_some_and(|c| c.limina_memory_write(ctx_id, mem_id, buf))
-    }
-
-    pub fn limina_classic_content_export(&self, ctx_id: u32) -> Option<Vec<u8>> {
-        self.components
-            .get(&self.default_component)
-            .and_then(|c| c.limina_classic_content_export(ctx_id))
-    }
-
-    pub fn limina_classic_content_restore(&self, ctx_id: u32, data: &[u8]) -> bool {
-        self.components
-            .get(&self.default_component)
-            .is_some_and(|c| c.limina_classic_content_restore(ctx_id, data))
+            .and_then(|c| c.limina_context_restore_contents(ctx_id, parts))
     }
 
     /// Creates a fence with the given `fence`.

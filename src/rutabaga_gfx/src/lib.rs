@@ -21,6 +21,11 @@ mod rutabaga_snapshot;
 mod rutabaga_utils;
 mod virgl_renderer;
 
+pub use crate::rutabaga_core::ContextCaptured;
+pub use crate::rutabaga_core::ContextNotCaptured;
+pub use crate::rutabaga_core::ContextPart;
+pub use crate::rutabaga_core::ContextPartSink;
+pub use crate::rutabaga_core::ContextRebuilt;
 pub use crate::rutabaga_core::Rutabaga;
 pub use crate::rutabaga_core::RutabagaBuilder;
 pub use crate::rutabaga_core::calculate_capset_mask;
