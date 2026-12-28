@@ -155,6 +155,9 @@ pub struct VmResources {
     /// limina, firmware boots: ask the firmware to show its console and the loader's boot menu
     /// this boot (`/chosen/libkrun,boot-menu`).
     pub boot_menu: bool,
+    /// limina, firmware boots: ask the firmware to boot from read-only media, a disc in a drive,
+    /// ahead of its boot options this boot (`/chosen/libkrun,boot-disc`).
+    pub boot_disc: bool,
     /// The console id to use for console= in the kernel cmdline
     pub kernel_console: Option<String>,
     /// Serial consoles to attach to the guest
@@ -358,6 +361,7 @@ mod tests {
             extra_bootargs: None,
             boot_logo: None,
             boot_menu: false,
+            boot_disc: false,
             serial_consoles: Vec::new(),
             kernel_console: None,
             #[cfg(target_arch = "riscv64")]

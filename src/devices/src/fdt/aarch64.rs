@@ -105,6 +105,7 @@ pub fn create_fdt<T: DeviceInfoForFDT + Clone + Debug>(
     extra_bootargs: Option<&str>,
     boot_logo_len: Option<u64>,
     boot_menu: bool,
+    boot_disc: bool,
 ) -> Result<Vec<u8>> {
     // Alocate stuff necessary for the holding the blob.
     let mut fdt = FdtWriter::new()?;
@@ -135,6 +136,7 @@ pub fn create_fdt<T: DeviceInfoForFDT + Clone + Debug>(
         device_info,
         extra_bootargs,
         boot_menu,
+        boot_disc,
     )?;
     create_gic_node(&mut fdt, gic_device)?;
     create_timer_node(&mut fdt)?;
@@ -336,6 +338,7 @@ fn create_chosen_node<T: DeviceInfoForFDT + Clone + Debug>(
     dev_info: &[(DeviceType, T)],
     extra_bootargs: Option<&str>,
     boot_menu: bool,
+    boot_disc: bool,
 ) -> Result<()> {
     let chosen_node = fdt.begin_node("chosen")?;
     fdt.property_string("bootargs", cmdline)?;
@@ -346,6 +349,11 @@ fn create_chosen_node<T: DeviceInfoForFDT + Clone + Debug>(
     // limina: a firmware that sees this shows its console and the loader's boot menu.
     if boot_menu {
         fdt.property_null("libkrun,boot-menu")?;
+    }
+    // limina: a firmware that sees this tries the loader on read-only media (a disc in a
+    // drive) before the boot options an installed system left.
+    if boot_disc {
+        fdt.property_null("libkrun,boot-disc")?;
     }
 
     let mut rng_seed = [0u8; 64];
@@ -754,12 +762,32 @@ mod tests {
     }
 
     fn build_chosen_dtb(cmdline: &str) -> Vec<u8> {
+        build_chosen_dtb_asking(cmdline, false)
+    }
+
+    fn build_chosen_dtb_asking(cmdline: &str, boot_disc: bool) -> Vec<u8> {
         let mut fdt = FdtWriter::new().expect("failed to create FdtWriter");
         let root = fdt.begin_node("").expect("failed to open root node");
-        create_chosen_node::<DummyDeviceInfo>(&mut fdt, cmdline, &None, &[], None, false)
-            .expect("create_chosen_node failed");
+        create_chosen_node::<DummyDeviceInfo>(
+            &mut fdt,
+            cmdline,
+            &None,
+            &[],
+            None,
+            false,
+            boot_disc,
+        )
+        .expect("create_chosen_node failed");
         fdt.end_node(root).expect("failed to close root node");
         fdt.finish().expect("failed to finish FDT")
+    }
+
+    #[test]
+    fn chosen_asks_for_the_disc_only_when_told_to() {
+        let asked = parse_chosen_properties(&build_chosen_dtb_asking("quiet", true));
+        assert_eq!(asked.get("libkrun,boot-disc"), Some(&Vec::new()));
+        let plain = parse_chosen_properties(&build_chosen_dtb("quiet"));
+        assert!(!plain.contains_key("libkrun,boot-disc"));
     }
 
     fn read_be_u32(bytes: &[u8], offset: usize) -> u32 {
