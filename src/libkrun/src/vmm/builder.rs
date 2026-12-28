@@ -1638,6 +1638,8 @@ pub fn build_microvm(
         #[cfg(feature = "gpu")]
         gpu_device: None,
         balloon_control_handle: None,
+        #[cfg(feature = "blk")]
+        block_media_handles: Default::default(),
         #[cfg(not(feature = "tee"))]
         mem_device: None,
         #[cfg(target_os = "macos")]
