@@ -2139,7 +2139,11 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
         )
         .map_err(os_error("create the block device"))?;
 
+        let id = block.id().clone();
         let inner = Arc::new(Mutex::new(block));
+        // limina: kept so the embedder can change a read-only device's media on the live VM.
+        ctx.vmm
+            .add_block_media_handle(id, devices::virtio::BlockMediaHandle::new(inner.clone()));
         ctx.register(inner)
     }
 }

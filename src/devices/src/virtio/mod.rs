@@ -53,7 +53,7 @@ pub mod wake_probe;
 #[cfg(not(feature = "tee"))]
 pub use self::balloon::*;
 #[cfg(feature = "blk")]
-pub use self::block::{Block, CacheType};
+pub use self::block::{Block, BlockMediaHandle, CacheType};
 pub use self::console::*;
 pub use self::device::*;
 pub use self::dump_gate::{DumpGate, DumpSection};

@@ -272,6 +272,8 @@ pub struct Vmm {
     /// limina: a handle for pushing balloon targets into the live virtio-balloon device, captured
     /// when the balloon is attached. `None` if no balloon (e.g. the `tee` build).
     balloon_control_handle: Option<devices::virtio::BalloonControlHandle>,
+    #[cfg(feature = "blk")]
+    block_media_handles: std::collections::HashMap<String, devices::virtio::BlockMediaHandle>,
 
     /// limina: the virtio-mem device, if attached.
     #[cfg(not(feature = "tee"))]
@@ -369,6 +371,24 @@ impl Vmm {
                 false
             }
         }
+    }
+
+    /// limina: the media handle of the block device attached as `id`, to change a read-only
+    /// device's image while the VM runs.
+    #[cfg(feature = "blk")]
+    pub fn block_media_handle(&self, id: &str) -> Option<devices::virtio::BlockMediaHandle> {
+        self.block_media_handles.get(id).cloned()
+    }
+
+    /// limina: record a block device's media handle at attach time (see
+    /// [`Self::block_media_handle`]).
+    #[cfg(feature = "blk")]
+    pub fn add_block_media_handle(
+        &mut self,
+        id: String,
+        handle: devices::virtio::BlockMediaHandle,
+    ) {
+        self.block_media_handles.insert(id, handle);
     }
 
     /// limina: the balloon control handle for the live virtio-balloon (if attached). limina-vmm
@@ -1066,6 +1086,7 @@ impl Vmm {
         _extra_bootargs: Option<&str>,
         _boot_logo_len: Option<usize>,
         _boot_menu: bool,
+        _boot_disc: bool,
         _virtio_mmio_devices: &[(u64, u32)],
         _pvh: bool,
         #[cfg(target_arch = "riscv64")] riscv_isa_info: &Option<
@@ -1118,6 +1139,7 @@ impl Vmm {
                 _extra_bootargs,
                 _boot_logo_len.map(|l| l as u64),
                 _boot_menu,
+                _boot_disc,
             )
             .map_err(Error::SetupFDT)?;
             if _acpi_enabled {

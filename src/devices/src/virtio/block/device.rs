@@ -16,7 +16,7 @@ use std::os::linux::fs::MetadataExt;
 use std::os::macos::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::result;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 
 use imago::{
@@ -243,6 +243,22 @@ struct VirtioBlkConfig {
 // Safe because it only has data and has no implicit padding.
 unsafe impl ByteValued for VirtioBlkConfig {}
 
+/// limina: changes the media of one attached block device while the VM runs
+/// ([`Block::change_media`]). Taken at attach time and held by the VMM's embedder.
+#[derive(Clone)]
+pub struct BlockMediaHandle(Arc<Mutex<Block>>);
+
+impl BlockMediaHandle {
+    pub fn new(block: Arc<Mutex<Block>>) -> Self {
+        Self(block)
+    }
+
+    /// See [`Block::change_media`].
+    pub fn change_media(&self, path: &Path) -> io::Result<u64> {
+        self.0.lock().unwrap().change_media(path)
+    }
+}
+
 /// Virtio device for exposing block level read/write operations on a host file.
 pub struct Block {
     // Host file and properties.
@@ -387,6 +403,34 @@ impl Block {
             read_pool_size,
             dump_gate: Arc::default(),
         })
+    }
+
+    /// limina: replace a read-only device's image with the raw image at `path` while the guest
+    /// runs, and tell the driver its capacity changed. Returns the new capacity in sectors.
+    ///
+    /// The guest sees the new contents on its next read. A filesystem it still has mounted
+    /// from the old image keeps what it cached of it, exactly as with a disc pulled from a
+    /// drive: the guest unmounts first. A zero-length image is an empty drive.
+    pub fn change_media(&mut self, path: &Path) -> io::Result<u64> {
+        if !self.is_read_only() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "only a read-only device's media can be changed",
+            ));
+        }
+        let file = ImagoFile::open(StorageOpenOptions::new().filename(path))?;
+        let image = FormatAccess::new(Raw::<Box<dyn DynStorage>>::open_image(
+            Box::new(file),
+            false,
+        )?);
+        let nsectors = image.size() >> SECTOR_SHIFT;
+        // Requests take this lock one at a time, so none straddles the two images.
+        *self.disk_image.write().unwrap() = image;
+        self.config.capacity = nsectors;
+        if self.device_state.is_activated() {
+            self.device_state.signal_config_change();
+        }
+        Ok(nsectors)
     }
 
     /// Provides the ID of this block device.
@@ -589,6 +633,69 @@ mod tests {
                 .expect_err("the named file was opened");
             assert!(refused.to_string().contains("denied"), "{refused}");
         }
+    }
+
+    fn media(len: u64, fill: u8) -> NamedTempFile {
+        let mut file = NamedTempFile::new().expect("create the media");
+        file.write_all(&vec![fill; len as usize])
+            .expect("fill the media");
+        file
+    }
+
+    fn drive(path: &Path, read_only: bool) -> Block {
+        Block::new(
+            "drive".to_string(),
+            None,
+            CacheType::Unsafe,
+            path.to_path_buf(),
+            DiskFormat::Raw,
+            read_only,
+            false,
+            SyncMode::None,
+            false,
+            None,
+            false,
+        )
+        .expect("create the device")
+    }
+
+    #[test]
+    fn changed_media_is_what_the_device_reads_and_reports() {
+        let first = media(4 * SECTOR_SIZE, 0xaa);
+        let second = media(16 * SECTOR_SIZE, 0xbb);
+        let mut block = drive(first.path(), true);
+        let capacity = |block: &Block| block.config.capacity;
+        let first_byte = |block: &Block| {
+            let mut data = [0u8; 1];
+            block
+                .disk_image
+                .read()
+                .unwrap()
+                .read(&mut data[..], 0)
+                .unwrap();
+            data[0]
+        };
+        assert_eq!((capacity(&block), first_byte(&block)), (4, 0xaa));
+
+        assert_eq!(block.change_media(second.path()).unwrap(), 16);
+        assert_eq!((capacity(&block), first_byte(&block)), (16, 0xbb));
+
+        let empty = media(0, 0);
+        assert_eq!(block.change_media(empty.path()).unwrap(), 0);
+        assert_eq!(capacity(&block), 0);
+    }
+
+    #[test]
+    fn a_writable_device_keeps_its_media() {
+        let first = media(4 * SECTOR_SIZE, 0xaa);
+        let second = media(16 * SECTOR_SIZE, 0xbb);
+        let mut block = drive(first.path(), false);
+        let refused = block
+            .change_media(second.path())
+            .expect_err("it was changed");
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        let capacity = block.config.capacity;
+        assert_eq!(capacity, 4);
     }
 
     fn backing_file() -> File {

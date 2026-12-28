@@ -1638,6 +1638,8 @@ pub fn build_microvm(
         #[cfg(feature = "gpu")]
         gpu_device: None,
         balloon_control_handle: None,
+        #[cfg(feature = "blk")]
+        block_media_handles: Default::default(),
         #[cfg(not(feature = "tee"))]
         mem_device: None,
         #[cfg(target_os = "macos")]
@@ -1924,6 +1926,7 @@ pub fn build_microvm(
         vm_resources.extra_bootargs.as_deref(),
         vm_resources.boot_logo.as_ref().map(Vec::len),
         vm_resources.boot_menu,
+        vm_resources.boot_disc,
         &virtio_mmio_devices,
         payload_config.pvh,
         #[cfg(target_arch = "riscv64")]
