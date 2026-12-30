@@ -102,3 +102,21 @@ impl TryFrom<u32> for SyncMode {
         }
     }
 }
+
+/// What a disk tells its [`HostFullFn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostFull {
+    /// The host has no room for a request the guest made. The disk keeps it, and says this again
+    /// before every new try.
+    Full,
+    /// The request went through, or the device is being taken down: nothing is kept any more.
+    Over,
+}
+
+/// Told when the host's storage is full (`ENOSPC`, `EDQUOT`) under a disk, which then keeps the
+/// request instead of failing it. Answers [`HostFull::Full`] with whether to try again now; the
+/// answer to [`HostFull::Over`] is ignored.
+///
+/// Called on the disk's worker thread, which serves nothing else meanwhile: it must not block, nor
+/// take a lock that is held while the device is reset.
+pub type HostFullFn = std::sync::Arc<dyn Fn(HostFull) -> bool + Send + Sync>;

@@ -2038,6 +2038,7 @@ pub struct BlockDevice {
     parallel_reads: bool,
     read_pool_size: Option<NonZeroUsize>,
     open_referenced_files: bool,
+    host_full: Option<devices::virtio::HostFullFn>,
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(send, cfg = "feature = \"blk\""))]
@@ -2062,6 +2063,7 @@ impl BlockDevice {
             parallel_reads: false,
             read_pool_size: None,
             open_referenced_files: true,
+            host_full: None,
         })
     }
 
@@ -2112,6 +2114,16 @@ impl BlockDevice {
 }
 
 #[cfg(feature = "blk")]
+impl BlockDevice {
+    /// Keep a request the host's storage has no room for, instead of failing it to the guest,
+    /// whose file system would turn read-only. `cb` is asked when to try it again; see
+    /// [`devices::virtio::HostFullFn`].
+    pub fn set_host_full_callback(&mut self, cb: devices::virtio::HostFullFn) {
+        self.host_full = Some(cb);
+    }
+}
+
+#[cfg(feature = "blk")]
 impl sealed::Device for BlockDevice {}
 
 #[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"blk\""))]
@@ -2124,7 +2136,7 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
     ) -> Result<(), ConfigurationError> {
         use devices::virtio::CacheType;
 
-        let block = devices::virtio::Block::new(
+        let mut block = devices::virtio::Block::new(
             self.id,
             None,
             CacheType::auto(&self.disk_image_path),
@@ -2138,6 +2150,9 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
             self.open_referenced_files,
         )
         .map_err(os_error("create the block device"))?;
+        if let Some(cb) = self.host_full {
+            block.set_host_full_callback(cb);
+        }
 
         let inner = Arc::new(Mutex::new(block));
         ctx.register(inner)

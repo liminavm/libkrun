@@ -2,6 +2,7 @@ use crate::virtio::descriptor_utils::{Reader, Writer};
 
 use super::super::DeviceQueue;
 use super::device::{CacheType, DiskProperties};
+use super::{HostFull, HostFullFn};
 use crate::virtio::DescriptorChain;
 
 use crate::virtio::{DumpGate, InterruptTransport};
@@ -33,6 +34,27 @@ pub enum RequestError {
     WritingZeroes(io::Error),
     UnknownRequest,
 }
+
+impl RequestError {
+    /// Whether the request failed because the host's storage is full.
+    fn host_full(&self) -> bool {
+        match self {
+            Self::Discarding(e)
+            | Self::DiscardingToZero(e)
+            | Self::FlushingToDisk(e)
+            | Self::ReadingFromDescriptor(e)
+            | Self::WritingToDescriptor(e)
+            | Self::WritingZeroes(e) => matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            ),
+            Self::InvalidDataLength | Self::UnknownRequest => false,
+        }
+    }
+}
+
+/// How long a request the host has no room for waits between two tries.
+const HOST_FULL_POLL_MS: i32 = 500;
 
 /// The request header represents the mandatory fields of each block device request.
 ///
@@ -229,6 +251,7 @@ pub struct BlockWorker {
     parallel_reads: bool,
     read_pool_size: Option<NonZeroUsize>,
     dump_gate: Arc<DumpGate>,
+    host_full: Option<HostFullFn>,
 }
 
 impl BlockWorker {
@@ -242,6 +265,7 @@ impl BlockWorker {
         parallel_reads: bool,
         read_pool_size: Option<NonZeroUsize>,
         dump_gate: Arc<DumpGate>,
+        host_full: Option<HostFullFn>,
     ) -> Self {
         Self {
             device_queue,
@@ -252,6 +276,7 @@ impl BlockWorker {
             parallel_reads,
             read_pool_size,
             dump_gate,
+            host_full,
         }
     }
 
@@ -485,8 +510,61 @@ impl BlockWorker {
             }
         }
 
-        let result = Self::process_request(request_header, &mut reader, &mut writer, &self.disk);
-        self.complete_request(head_index, writer.bytes_written(), status_writer, result);
+        let mut written = 0;
+        let result = self.keep_while_host_full(|| {
+            // A try consumes both, and the next one starts from the beginning.
+            let (mut reader, mut writer) = (reader.clone(), writer.clone());
+            let result =
+                Self::process_request(request_header, &mut reader, &mut writer, &self.disk);
+            written = writer.bytes_written();
+            result
+        });
+        self.complete_request(head_index, written, status_writer, result);
+    }
+
+    /// Run `request`, and as long as the host has no room for it run it again when the embedder
+    /// says to. Gives up when the device is stopped.
+    fn keep_while_host_full(
+        &self,
+        mut request: impl FnMut() -> result::Result<(), RequestError>,
+    ) -> result::Result<(), RequestError> {
+        let mut result = request();
+        let Some(host_full) = &self.host_full else {
+            return result;
+        };
+        let mut kept = false;
+        while let Err(e) = &result
+            && e.host_full()
+        {
+            if !kept {
+                log::warn!("the host's storage is full; keeping the guest's request: {e:?}");
+                kept = true;
+            }
+            let retry = host_full(HostFull::Full);
+            if self.stopped_within(HOST_FULL_POLL_MS) {
+                break;
+            }
+            if retry {
+                result = request();
+            }
+        }
+        if kept {
+            host_full(HostFull::Over);
+        }
+        result
+    }
+
+    /// Whether the device is asked to stop within `timeout_ms`. Leaves the event for the main loop.
+    fn stopped_within(&self, timeout_ms: i32) -> bool {
+        let mut epoll = Epoll::new().unwrap();
+        let fd = self.stop_fd.as_raw_fd();
+        let _ = epoll.ctl(
+            ControlOperation::Add,
+            fd,
+            &EpollEvent::new(EventSet::IN, fd as u64),
+        );
+        let mut events = [EpollEvent::new(EventSet::empty(), 0)];
+        matches!(epoll.wait(1, timeout_ms, &mut events), Ok(n) if n > 0)
     }
 
     fn complete_request(
@@ -655,6 +733,90 @@ mod tests {
         .unwrap()
     }
 
+    fn idle_worker(host_full: Option<HostFullFn>) -> BlockWorker {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let queue = VirtQueue::new(GuestAddress(0), &mem, 16).create_queue();
+        BlockWorker::new(
+            DeviceQueue::new(queue, Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())),
+            InterruptTransport::new(DummyIrqChip::new().into(), "block test".into()).unwrap(),
+            mem,
+            test_disk(false),
+            EventFd::new(EFD_NONBLOCK).unwrap(),
+            false,
+            None,
+            Arc::default(),
+            host_full,
+        )
+    }
+
+    fn no_room() -> result::Result<(), RequestError> {
+        Err(RequestError::FlushingToDisk(io::Error::from_raw_os_error(
+            libc::ENOSPC,
+        )))
+    }
+
+    /// Everything the callback was told, and the answers it gives to `Full`, in order.
+    fn recorder(answers: &[bool]) -> (Arc<Mutex<Vec<HostFull>>>, HostFullFn) {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let (log, answers) = (told.clone(), Mutex::new(answers.to_vec().into_iter()));
+        let cb = Arc::new(move |event| {
+            log.lock().unwrap().push(event);
+            event == HostFull::Full && answers.lock().unwrap().next().unwrap_or(true)
+        });
+        (told, cb)
+    }
+
+    #[test]
+    fn a_request_the_host_has_no_room_for_is_kept_until_it_fits() {
+        let (told, cb) = recorder(&[false, true, true]);
+        let mut tries = 0;
+        let result = idle_worker(Some(cb)).keep_while_host_full(|| {
+            tries += 1;
+            if tries < 3 { no_room() } else { Ok(()) }
+        });
+        assert!(result.is_ok());
+        assert_eq!(tries, 3, "one try, and one per yes");
+        assert_eq!(
+            *told.lock().unwrap(),
+            [
+                HostFull::Full,
+                HostFull::Full,
+                HostFull::Full,
+                HostFull::Over
+            ]
+        );
+    }
+
+    #[test]
+    fn a_kept_request_lets_the_device_stop() {
+        let (told, cb) = recorder(&[false; 100]);
+        let worker = idle_worker(Some(cb));
+        worker.stop_fd.write(1).unwrap();
+        assert!(worker.keep_while_host_full(no_room).is_err());
+        assert_eq!(*told.lock().unwrap(), [HostFull::Full, HostFull::Over]);
+        assert!(
+            worker.stopped_within(0),
+            "the main loop still has to see it"
+        );
+    }
+
+    #[test]
+    fn only_a_full_host_keeps_a_request() {
+        let (told, cb) = recorder(&[]);
+        let worker = idle_worker(Some(cb));
+        let failed = worker.keep_while_host_full(|| {
+            Err(RequestError::FlushingToDisk(io::Error::from_raw_os_error(
+                libc::EIO,
+            )))
+        });
+        assert!(failed.is_err());
+        assert!(told.lock().unwrap().is_empty());
+        assert!(
+            idle_worker(None).keep_while_host_full(no_room).is_err(),
+            "nobody to ask: it fails"
+        );
+    }
+
     fn wait_for_completion(pool: &ReadPool) {
         let mut epoll = Epoll::new().unwrap();
         epoll
@@ -723,6 +885,7 @@ mod tests {
                 parallel,
                 None,
                 Arc::default(),
+                None,
             );
             let mut pool = parallel.then(|| ReadPool::new(2, &worker.disk));
             worker.dispatch_request(&mem, pool.as_mut(), head);

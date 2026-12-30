@@ -48,7 +48,7 @@ use super::{
 
 use crate::virtio::{
     ActivateError, DumpGate, InterruptTransport,
-    block::{DiskFormat, SyncMode},
+    block::{DiskFormat, HostFullFn, SyncMode},
 };
 
 /// Configuration options for disk caching.
@@ -256,6 +256,7 @@ pub struct Block {
     read_pool_size: Option<NonZeroUsize>,
     /// Held closed by a snapshot while it copies guest RAM; every worker passes through it.
     dump_gate: Arc<DumpGate>,
+    host_full: Option<HostFullFn>,
 
     // Virtio fields.
     pub(crate) avail_features: u64,
@@ -386,7 +387,14 @@ impl Block {
             parallel_reads,
             read_pool_size,
             dump_gate: Arc::default(),
+            host_full: None,
         })
+    }
+
+    /// Keep a request the host has no room for, and ask `cb` when to try it again. Without one
+    /// such a request fails, as any other error does.
+    pub fn set_host_full_callback(&mut self, cb: HostFullFn) {
+        self.host_full = Some(cb);
     }
 
     /// Provides the ID of this block device.
@@ -490,6 +498,7 @@ impl VirtioDevice for Block {
             self.parallel_reads,
             self.read_pool_size,
             self.dump_gate.clone(),
+            self.host_full.clone(),
         );
         self.worker_thread = Some(worker.run());
 
