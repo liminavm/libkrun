@@ -103,6 +103,15 @@ fn shape_of(d: SurfaceDesc) -> SurfaceShape {
     }
 }
 
+/// Hands back a chain whose buffers are not in guest memory, with nothing written: there is nowhere
+/// to answer it, and the queue goes on.
+fn return_bad_chain(queue: &mut VirtQueue, mem: &GuestMemoryMmap, index: u16, why: &GpuError) {
+    error!("gpu: bad descriptor chain: {why:?}");
+    if let Err(e) = queue.add_used(mem, index, 0) {
+        error!("failed to add used elements to the queue: {e:?}");
+    }
+}
+
 pub struct Worker<F> {
     /// Wakes the inner epoll loop when a [`WorkerCmd`] is waiting on `cmd_rx` (the queue fds
     /// epoll can't observe the channel). Persistent across activations.
@@ -1688,12 +1697,21 @@ impl<F: DisplayBackend + 'static> Worker<F> {
             let head = control_queue.lock().unwrap().pop(&mem);
 
             if let Some(head) = head {
-                let mut reader = Reader::new(&mem, head.clone())
+                let ends = Reader::new(&mem, head.clone())
                     .map_err(GpuError::QueueReader)
-                    .unwrap();
-                let mut writer = Writer::new(&mem, head.clone())
-                    .map_err(GpuError::QueueWriter)
-                    .unwrap();
+                    .and_then(|reader| {
+                        let writer =
+                            Writer::new(&mem, head.clone()).map_err(GpuError::QueueWriter)?;
+                        Ok((reader, writer))
+                    });
+                let (mut reader, mut writer) = match ends {
+                    Ok(ends) => ends,
+                    Err(e) => {
+                        return_bad_chain(&mut control_queue.lock().unwrap(), &mem, head.index, &e);
+                        used_any = true;
+                        continue;
+                    }
+                };
 
                 let mut resp = Err(GpuResponse::ErrUnspec);
                 let mut gpu_cmd = None;
@@ -1905,9 +1923,15 @@ impl<F: DisplayBackend + 'static> Worker<F> {
             let head = cursor_queue.lock().unwrap().pop(&mem);
             let Some(head) = head else { break };
 
-            let mut reader = Reader::new(&mem, head.clone())
-                .map_err(GpuError::QueueReader)
-                .unwrap();
+            let mut reader = match Reader::new(&mem, head.clone()) {
+                Ok(reader) => reader,
+                Err(e) => {
+                    let e = GpuError::QueueReader(e);
+                    return_bad_chain(&mut cursor_queue.lock().unwrap(), &mem, head.index, &e);
+                    used_any = true;
+                    continue;
+                }
+            };
             match GpuCommand::decode(&mut reader) {
                 Ok((hdr, cmd)) => {
                     if let Err(resp) =

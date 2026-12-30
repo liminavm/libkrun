@@ -4290,7 +4290,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
         let mut rutabaga_iovecs = None;
 
         if resource_create_blob.blob_flags & VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE != 0 {
-            panic!("GUEST_HANDLE unimplemented");
+            // Not offered (`VIRTIO_GPU_F_CREATE_GUEST_HANDLE`), so no driver should ask.
+            return Err(ErrInvalidParameter);
         } else if resource_create_blob.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D {
             rutabaga_iovecs =
                 Some(sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?);

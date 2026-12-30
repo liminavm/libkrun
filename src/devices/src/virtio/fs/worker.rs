@@ -191,24 +191,31 @@ impl FsWorker {
     fn process_queue(&mut self, queue_index: usize) {
         let queue = &mut self.queues[queue_index];
         while let Some(head) = queue.pop(&self.mem) {
-            let reader = Reader::new(&self.mem, head.clone())
+            // A chain whose buffers are not in guest memory is handed back with nothing written.
+            let ends = Reader::new(&self.mem, head.clone())
                 .map_err(FsError::QueueReader)
-                .unwrap();
-            let writer = Writer::new(&self.mem, head.clone())
-                .map_err(FsError::QueueWriter)
-                .unwrap();
-
-            let len = match self.server.handle_message(
-                reader,
-                writer,
-                self.allow_idmap,
-                self.shm_region.as_ref().map(|shm| &shm.region),
-                #[cfg(target_os = "macos")]
-                &self.map_sender,
-            ) {
-                Ok(len) => len,
+                .and_then(|reader| {
+                    let writer =
+                        Writer::new(&self.mem, head.clone()).map_err(FsError::QueueWriter)?;
+                    Ok((reader, writer))
+                });
+            let len = match ends {
+                Ok((reader, writer)) => self
+                    .server
+                    .handle_message(
+                        reader,
+                        writer,
+                        self.allow_idmap,
+                        self.shm_region.as_ref().map(|shm| &shm.region),
+                        #[cfg(target_os = "macos")]
+                        &self.map_sender,
+                    )
+                    .unwrap_or_else(|e| {
+                        error!("error handling message: {e:?}");
+                        0
+                    }),
                 Err(e) => {
-                    error!("error handling message: {e:?}");
+                    error!("bad descriptor chain: {e:?}");
                     0
                 }
             };

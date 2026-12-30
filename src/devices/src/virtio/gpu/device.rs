@@ -692,9 +692,13 @@ mod tests {
     use super::*;
     use crate::display::NoopDisplayBackend;
     use crate::legacy::DummyIrqChip;
+    use crate::virtio::gpu::protocol;
+    use crate::virtio::queue::tests::VirtQueue;
+    use crate::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
     use crate::virtio::{InterruptTransport, Queue};
     use std::sync::Arc;
-    use vm_memory::GuestAddress;
+    use vm_memory::{Bytes, GuestAddress};
+    use zerocopy::IntoBytes;
 
     fn dummy_device_queue() -> DeviceQueue {
         DeviceQueue::new(
@@ -758,6 +762,121 @@ mod tests {
 
         // Drop joins the worker (Shutdown + stop_fd kick); a broken teardown would hang here.
         drop(gpu);
+    }
+
+    /// A driver's side of both queues, over a device that draws in software.
+    struct Driver<'a> {
+        mem: &'a GuestMemoryMmap,
+        queues: [VirtQueue<'a>; 2],
+        kicks: [Arc<EventFd>; 2],
+        _gpu: Gpu<NoopDisplayBackend>,
+    }
+
+    const REQUEST: u64 = 0x8000;
+    const RESPONSE: u64 = 0x9000;
+
+    impl<'a> Driver<'a> {
+        fn new(mem: &'a GuestMemoryMmap) -> Self {
+            let queues = [0, 0x4000].map(|at| VirtQueue::new(GuestAddress(at), mem, QUEUE_SIZE));
+            let kicks = [(); 2].map(|()| Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()));
+            let mut gpu = test_gpu();
+            gpu.set_shm_region(VirtioShmRegion {
+                host_addr: 0,
+                guest_addr: 0,
+                size: 0,
+            });
+            let intc =
+                InterruptTransport::new(DummyIrqChip::new().into(), "gpu-test".into()).unwrap();
+            let device_queues = std::iter::zip(&queues, &kicks)
+                .map(|(q, kick)| DeviceQueue::new(q.create_queue(), kick.clone()))
+                .collect();
+            gpu.activate(mem.clone(), intc, device_queues).unwrap();
+            Self {
+                mem,
+                queues,
+                kicks,
+                _gpu: gpu,
+            }
+        }
+
+        /// Publishes the chain at descriptor 0 and waits for it to come back. The length used.
+        fn submit(&self, queue: usize) -> u32 {
+            let q = &self.queues[queue];
+            let at = q.avail.idx.get();
+            q.avail.ring[usize::from(at % q.size())].set(0);
+            q.avail.idx.set(at + 1);
+            self.kicks[queue].write(1).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while q.used.idx.get() != at + 1 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "queue {queue}: the chain never came back"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            q.used.ring[usize::from(at % q.size())].get().len
+        }
+
+        /// Sends `request` on the control queue; the type of the answer.
+        fn control(&self, request: &[u8]) -> u32 {
+            self.mem
+                .write_slice(request, GuestAddress(REQUEST))
+                .unwrap();
+            let q = &self.queues[0];
+            q.dtable[0].set(REQUEST, request.len() as u32, VIRTQ_DESC_F_NEXT, 1);
+            q.dtable[1].set(RESPONSE, 0x1000, VIRTQ_DESC_F_WRITE, 0);
+            assert_ne!(self.submit(0), 0, "a command is answered");
+            self.mem.read_obj(GuestAddress(RESPONSE)).unwrap()
+        }
+
+        fn display_info(&self) -> u32 {
+            let hdr = protocol::virtio_gpu_ctrl_hdr {
+                type_: protocol::VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
+                ..Default::default()
+            };
+            self.control(hdr.as_bytes())
+        }
+    }
+
+    const NOWHERE: u64 = 0xdead_0000;
+
+    #[test]
+    fn a_chain_outside_guest_memory_does_not_end_the_worker() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let driver = Driver::new(&mem);
+        for (queue, flags) in [(0, 0), (0, VIRTQ_DESC_F_WRITE), (1, 0)] {
+            driver.queues[queue].dtable[0].set(NOWHERE, 24, flags, 0);
+            assert_eq!(driver.submit(queue), 0);
+            assert_eq!(
+                driver.display_info(),
+                protocol::VIRTIO_GPU_RESP_OK_DISPLAY_INFO
+            );
+        }
+    }
+
+    #[test]
+    fn a_blob_flag_nobody_implements_is_refused() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let driver = Driver::new(&mem);
+        let hdr = protocol::virtio_gpu_ctrl_hdr {
+            type_: protocol::VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
+            ..Default::default()
+        };
+        let blob = protocol::virtio_gpu_resource_create_blob {
+            resource_id: 1,
+            blob_mem: 1,
+            blob_flags: protocol::VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE,
+            size: 0x1000,
+            ..Default::default()
+        };
+        assert_eq!(
+            driver.control(&[hdr.as_bytes(), blob.as_bytes()].concat()),
+            protocol::VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+        );
+        assert_eq!(
+            driver.display_info(),
+            protocol::VIRTIO_GPU_RESP_OK_DISPLAY_INFO
+        );
     }
 
     #[test]

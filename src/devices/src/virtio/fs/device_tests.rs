@@ -496,3 +496,40 @@ fn reset_before_activation_clears_sync_negotiation() {
     transport.write(0, 0x70, &0u32.to_le_bytes());
     assert!(!fs.lock().unwrap().sync_enabled());
 }
+
+/// Every queue goes on after a chain outside guest memory, and after a read whose reply has no room
+/// for the reply's own header.
+#[test]
+fn a_chain_the_device_cannot_use_does_not_end_the_queue() {
+    const NOWHERE: u64 = 0xdead_0000;
+    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+    let mut device = TestDevice::new(&mem, 1, true, false);
+    // 1 is the worker's, 2 is served on the vCPU that kicks it.
+    for index in [1, 2] {
+        let mut completes = |device: &mut TestDevice, what: &str| {
+            device.notify(index);
+            let expected = device.queues[index].avail.idx.get();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while device.used_index(index) != expected {
+                assert!(Instant::now() < deadline, "queue {index}: {what}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        for bad in [0, 1] {
+            device.publish(index, Opcode::Lookup, b"missing\0", 0);
+            device.queues[index].dtable[bad].addr.set(NOWHERE);
+            completes(&mut device, "a chain outside memory");
+        }
+        for opcode in [Opcode::Read, Opcode::Readdir] {
+            device.publish(index, opcode, &[0; 40], 0);
+            device.queues[index].dtable[1].len.set(8);
+            completes(&mut device, "a reply with no room for its header");
+        }
+        let (expected, unique) = device.publish(index, Opcode::Lookup, b"missing\0", 0);
+        completes(&mut device, "a good request after them");
+        assert_eq!(
+            device.response(index, expected, unique).error,
+            -libc::ENOENT
+        );
+    }
+}

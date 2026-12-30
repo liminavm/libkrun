@@ -570,7 +570,7 @@ impl<F: FileSystem + Sync> Server<F> {
         };
 
         // Split the writer into 2 pieces: one for the `OutHeader` and the rest for the data.
-        let data_writer = ZCWriter(w.split_at(size_of::<OutHeader>()).unwrap());
+        let data_writer = ZCWriter(after_header(&mut w)?);
 
         match self.fs.read(
             Context::from(in_header),
@@ -1010,7 +1010,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         // Skip over enough bytes for the header.
-        let mut cursor = w.split_at(size_of::<OutHeader>()).unwrap();
+        let mut cursor = after_header(&mut w)?;
 
         let res = if plus {
             self.fs.readdirplus(
@@ -1484,6 +1484,13 @@ fn reply_ok<T: ByteValued>(
 
     debug_assert_eq!(len, w.bytes_written());
     Ok(w.bytes_written())
+}
+
+/// Splits the reply's payload off `w`, which keeps the room for the header. A guest that left no room
+/// for the header cannot be answered.
+fn after_header<'a>(w: &mut Writer<'a>) -> Result<Writer<'a>> {
+    w.split_at(size_of::<OutHeader>())
+        .map_err(|e| Error::EncodeMessage(io::Error::new(io::ErrorKind::WriteZero, e)))
 }
 
 fn reply_error(e: io::Error, unique: u64, mut w: Writer) -> Result<usize> {
